@@ -1,13 +1,11 @@
-"""The README's terminal picture is a record of a real session, and this test keeps it one.
+"""demo/transcript.json is replayed for real, and demo/terminal.svg is checked against it.
 
-Every command in demo/transcript.json is run again with bash, from the root
-of a scratch copy of the repository, and must print the same combined output
-and exit with the same status. demo/terminal.svg, drawn from the transcript,
-must show nothing the transcript does not hold.
-
-To record a new session after changing the demo or the output format:
-    UPDATE_DEMO_TRANSCRIPT=1 python -m unittest tests.test_demo_transcript
+So the README picture cannot drift from what the tool prints. Each recorded command runs with bash
+inside a fresh copy of the checkout; its combined stdout and stderr and its exit status must equal
+the record. UPDATE_DEMO_TRANSCRIPT=1 rewrites the transcript from that real run, which is the only
+way it is ever regenerated.
 """
+
 from __future__ import annotations
 
 import json
@@ -17,43 +15,60 @@ import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from typing import List, Tuple
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TypedDict
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRANSCRIPT = os.path.join(ROOT, "demo", "transcript.json")
-PICTURE = os.path.join(ROOT, "demo", "terminal.svg")
+from scratch import ROOT
+
+TRANSCRIPT = ROOT / "demo" / "transcript.json"
+PICTURE = ROOT / "demo" / "terminal.svg"
 PLACEHOLDER = "/path/to/checkout"
+NOT_COPIED = (".git", "__pycache__", "*.egg-info", "build", "dist", ".venv", ".*_cache")
 SVG = "{http://www.w3.org/2000/svg}"
-ELLIPSIS = "…"
+ELLIPSIS = "\u2026"
 
 
-def replay(entries: List[dict]) -> List[dict]:
-    """Run each recorded command in a fresh copy of the repository, in order."""
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = os.path.join(tmp, "codex-hook-bridge")
-        shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(
-            ".git", "__pycache__", "*.egg-info", "build", "dist", ".venv"))
-        env = dict(os.environ, XDG_STATE_HOME=os.path.join(tmp, "state"))
-        out = []
+class Entry(TypedDict):
+    """One recorded command, what it printed and its exit status."""
+
+    cmd: str
+    out: str
+    status: int
+
+
+def replay(entries: list[Entry]) -> Iterator[Entry]:
+    """Run every command, in order, in one throwaway copy and yield what it really did."""
+    with tempfile.TemporaryDirectory() as folder:
+        checkout = Path(folder) / "codex-hook-bridge"
+        shutil.copytree(ROOT, checkout, ignore=shutil.ignore_patterns(*NOT_COPIED))
         for entry in entries:
-            proc = subprocess.run(["bash", "-c", entry["cmd"]], cwd=copy, env=env, text=True,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            text = proc.stdout
-            # macOS reports the temp dir both as /var/... and /private/var/...
-            for form in (os.path.realpath(copy), copy):
-                text = text.replace(form, PLACEHOLDER)
-            out.append({"cmd": entry["cmd"], "out": text.rstrip("\n"), "status": proc.returncode})
-        return out
+            done = subprocess.run(
+                ["bash", "-c", entry["cmd"]],
+                cwd=checkout,
+                env={**os.environ, "XDG_STATE_HOME": f"{folder}/state"},
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            out = done.stdout
+            for shown in (str(checkout.resolve()), str(checkout)):  # macOS: /var is /private/var
+                out = out.replace(shown, PLACEHOLDER)
+            yield {"cmd": entry["cmd"], "out": out.rstrip("\n"), "status": done.returncode}
 
 
-def picture_rows() -> List[Tuple[str, str]]:
-    """(kind, text) for each session row of the picture: 'cmd' for a prompt
-    row, 'cont' for a wrapped command's continuation, 'out' for output."""
+def picture_rows() -> list[tuple[str, str]]:
+    """Every terminal row in the picture, title bar aside, as (kind, text).
+
+    A command row is a prompt tspan followed by the command, kind "cmd". A wrapped command goes on
+    in rows of class "cmd", indented four spaces, kind "cont". The rest is output, kind "out".
+    """
     rows = []
-    for text in ET.parse(PICTURE).getroot().iter(SVG + "text"):
+    for text in ET.parse(PICTURE).getroot().iter(f"{SVG}text"):
         if text.get("font-size"):
-            continue   # the title bar
-        spans = text.findall(SVG + "tspan")
+            continue
+        spans = text.findall(f"{SVG}tspan")
         if spans:
             rows.append(("cmd", spans[-1].text or ""))
         elif text.get("class") == "cmd":
@@ -63,62 +78,57 @@ def picture_rows() -> List[Tuple[str, str]]:
     return rows
 
 
-def shown_as(shown: str, line: str) -> bool:
-    """A drawn row is its line in full, or a front part of it ending in one ellipsis."""
-    if shown == line:
-        return True
-    return shown.endswith(ELLIPSIS) and shown.count(ELLIPSIS) == 1 and line.startswith(shown[:-1])
+class TestDemoTranscript(unittest.TestCase):
+    recorded: list[Entry]
+    replayed: list[Entry]
 
-
-class DemoTranscript(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        with open(TRANSCRIPT, encoding="utf-8") as fh:
-            cls.recorded = json.load(fh)
-        cls.replayed = replay(cls.recorded)
-        if os.environ.get("UPDATE_DEMO_TRANSCRIPT"):
-            with open(TRANSCRIPT, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(cls.replayed, indent=2, ensure_ascii=False) + "\n")
+        cls.recorded = json.loads(TRANSCRIPT.read_text(encoding="utf-8"))
+        cls.replayed = list(replay(cls.recorded))
+        if os.environ.get("UPDATE_DEMO_TRANSCRIPT") == "1":
+            text = json.dumps(cls.replayed, indent=2, ensure_ascii=False)
+            TRANSCRIPT.write_text(f"{text}\n", encoding="utf-8")
             cls.recorded = cls.replayed
 
-    def test_each_command_prints_and_exits_as_recorded(self) -> None:
+    def test_each_command_prints_exactly_what_was_recorded(self) -> None:
         self.assertEqual(len(self.replayed), len(self.recorded))
-        for i, (want, got) in enumerate(zip(self.recorded, self.replayed), 1):
-            with self.subTest(entry=i, cmd=want["cmd"]):
-                self.assertEqual(got["out"], want["out"], "entry %d printed something else" % i)
-                self.assertEqual(got["status"], want["status"], "entry %d exited %d, recorded %d"
-                                 % (i, got["status"], want["status"]))
+        for want, got in zip(self.recorded, self.replayed):
+            with self.subTest(command=want["cmd"]):
+                self.assertEqual(got, want)
 
-    def test_the_session_never_shows_a_machine_path(self) -> None:
+    def test_the_transcript_holds_no_machine_path(self) -> None:
         temp = tempfile.gettempdir()
-        markers = {os.path.expanduser("~"), temp, os.path.realpath(temp)}
         for entry in self.recorded:
-            for marker in markers:
-                self.assertNotIn(marker, entry["out"])
+            for place in (str(Path.home()), temp, os.path.realpath(temp)):
+                self.assertNotIn(place, entry["out"])
 
     def test_the_picture_draws_the_transcript_in_order_and_nothing_else(self) -> None:
         rows = picture_rows()
-        self.assertTrue(rows, "the picture has no session rows")
-        at = 0
+        self.assertTrue(rows, "the picture has no rows")
         for entry in self.recorded:
-            if at == len(rows):
-                break   # the picture may end between commands
-            kind, text = rows[at]
-            self.assertEqual(kind, "cmd", "row %d should start %r" % (at + 1, entry["cmd"]))
-            pieces = [text]
-            at += 1
-            while at < len(rows) and rows[at][0] == "cont":
-                pieces.append(rows[at][1])
-                at += 1
-            # a wrapped command row ends in " \"; the break took one space
-            rebuilt = " ".join(p[:-2] if p.endswith(" \\") else p for p in pieces)
-            self.assertEqual(rebuilt, entry["cmd"])
-            for line in [l for l in entry["out"].splitlines() if l.strip()]:
-                self.assertLess(at, len(rows), "the picture stops inside %r" % entry["cmd"])
-                self.assertEqual(rows[at][0], "out", "row %d should be output %r" % (at + 1, line))
-                self.assertTrue(shown_as(rows[at][1], line), "row %d shows %r, not %r" % (at + 1, rows[at][1], line))
-                at += 1
-        self.assertEqual(at, len(rows), "the picture has rows the transcript does not hold")
+            if not rows:
+                break  # the picture may end between two commands
+            pieces = [rows.pop(0)]
+            self.assertEqual(pieces[0][0], "cmd", f"a row should start {entry['cmd']!r}")
+            while rows and rows[0][0] == "cont":
+                pieces.append(rows.pop(0))
+            # a wrapped row ends in " \"; the break took one space
+            command = " ".join(text.removesuffix(" \\") for _, text in pieces)
+            self.assertEqual(command, entry["cmd"])
+            for line in filter(str.strip, entry["out"].splitlines()):
+                self.assertTrue(rows, f"the picture stops inside {entry['cmd']!r}")
+                self.assert_draws(rows.pop(0), line)
+        self.assertEqual(rows, [], "the picture has rows the transcript does not hold")
+
+    def assert_draws(self, row: tuple[str, str], line: str) -> None:
+        """Fail unless a row is a printed line in full, or its front and one ellipsis."""
+        kind, shown = row
+        self.assertEqual(kind, "out", f"{shown!r} is drawn where {line!r} was printed")
+        cut = shown.endswith(ELLIPSIS) and shown.count(ELLIPSIS) == 1
+        self.assertTrue(
+            shown == line or (cut and line.startswith(shown[:-1])), f"{shown!r}, {line!r}"
+        )
 
 
 if __name__ == "__main__":

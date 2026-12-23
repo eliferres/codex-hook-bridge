@@ -1,155 +1,208 @@
 """Every route accounted for: reached, unreachable with a reason, or accepted."""
+
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
-import tempfile
 import unittest
+from typing import Any
 
-from codex_hook_bridge.parity import check, failed, render
-from codex_hook_bridge.settings import Route
+from scratch import ScratchCase, settings
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def route(event: str, matcher: str, command: str = "check.sh", **handler: object) -> Route:
-    return Route(event, matcher, dict({"type": "command", "command": command}, **handler), "settings.json")
+from codex_hook_bridge.parity import Acceptance, check, failed, load_accepted, render
+from codex_hook_bridge.settings import Route, SettingsError
 
 
-def status(r: Route, accepted: list = None) -> tuple:
-    f = check([r], accepted)[0]
-    return f.status, f.reason
+def route(event: str, matcher: str, command: str = "check.sh", **fields: Any) -> Route:
+    handler = {"type": "command", "command": command, **fields}
+    return Route(event, matcher, handler, "settings.json")
 
 
-class Reach(unittest.TestCase):
-    def test_tool_matchers_reached_by_a_translation_are_reached(self) -> None:
-        self.assertEqual(status(route("PreToolUse", "Bash")), ("reached", "via Bash"))
-        self.assertEqual(status(route("PreToolUse", "Write|Edit|MultiEdit")),
-                         ("reached", "via Write, Edit"))
+def accept(event: str, matcher: str, reason: str, command: str = "check.sh") -> Acceptance:
+    return {"event": event, "matcher": matcher, "command": command, "reason": reason}
 
-    def test_a_multiedit_only_route_is_unreachable_with_the_reason(self) -> None:
-        self.assertEqual(status(route("PreToolUse", "MultiEdit")),
-                         ("unreachable", "MultiEdit is no longer a Claude Code tool; each patch hunk arrives as an Edit"))
-        self.assertEqual(status(route("PostToolUse", "")), ("reached", "every Codex tool call"))
+
+def verdict(found: Route, *accepted: Acceptance) -> tuple[str, str]:
+    """The status and the reason one route gets."""
+    finding = check([found], accepted)[0]
+    return finding.status, finding.reason
+
+
+class TestReach(unittest.TestCase):
+    def test_a_tool_matcher_is_reached_by_what_calls_are_translated_to(self) -> None:
+        for matcher, way in (
+            ("Bash", "via Bash"),
+            ("Write|Edit|MultiEdit", "via Write, Edit"),
+            ("", "every Codex tool call"),
+            ("*", "every Codex tool call"),
+        ):
+            with self.subTest(matcher=matcher):
+                self.assertEqual(verdict(route("PreToolUse", matcher)), ("reached", way))
 
     def test_mcp_matchers_are_reached_because_mcp_tools_keep_their_names(self) -> None:
-        self.assertEqual(status(route("PreToolUse", "mcp__github__.*"))[0], "reached")
+        for matcher in ("mcp__github__.*", "^mcp__github__.*", "Grep|mcp__github__search_code"):
+            with self.subTest(matcher=matcher):
+                self.assertEqual(verdict(route("PreToolUse", matcher))[0], "reached")
 
-    def test_a_claude_only_tool_is_unreachable_with_its_reason(self) -> None:
-        self.assertEqual(status(route("PreToolUse", "Grep|Glob")),
-                         ("unreachable", "Codex searches through its shell, so a search reaches Bash hooks instead"))
-
-    def test_a_claude_only_event_is_unreachable_with_its_reason(self) -> None:
-        self.assertEqual(status(route("Notification", "")), ("unreachable", "Codex fires no notification event"))
+    def test_a_claude_only_tool_or_event_is_unreachable_with_its_reason(self) -> None:
+        searches = "Codex searches through its shell, so a search reaches Bash hooks instead"
+        multi = "MultiEdit is no longer a Claude Code tool; each patch hunk arrives as an Edit"
+        for event, matcher, reason in (
+            ("PreToolUse", "Grep|Glob", searches),
+            ("PreToolUse", "MultiEdit", multi),
+            ("Notification", "", "Codex fires no notification event"),
+        ):
+            with self.subTest(event=event, matcher=matcher):
+                self.assertEqual(verdict(route(event, matcher)), ("unreachable", reason))
 
     def test_a_bridged_lifecycle_event_is_reached(self) -> None:
-        self.assertEqual(status(route("SessionStart", "startup")), ("reached", "Codex fires SessionStart"))
+        found = verdict(route("SessionStart", "startup"))
+        self.assertEqual(found, ("reached", "Codex fires SessionStart"))
 
     def test_a_handler_type_the_bridge_does_not_run_is_unreachable(self) -> None:
-        r = Route("Stop", "", {"type": "prompt", "prompt": "check"}, "s")
-        self.assertEqual(status(r)[0], "unreachable")
-        self.assertIn("prompt hooks are skipped", status(r)[1])
+        status, reason = verdict(Route("Stop", "", {"type": "prompt", "prompt": "check"}, "s"))
+        self.assertEqual(status, "unreachable")
+        self.assertIn("prompt hooks are skipped", reason)
 
-    def test_a_matcher_nothing_explains_is_unaccounted_and_fails(self) -> None:
-        findings = check([route("PreToolUse", "Deploy")])
-        self.assertEqual(findings[0].status, "unaccounted")
-        self.assertTrue(failed(findings))
+    def test_what_nothing_explains_is_unaccounted_and_fails(self) -> None:
+        compiled = "matcher is not a regular expression Python can evaluate"
+        for found, why in (
+            (route("PreToolUse", "Deploy"), "matches no tool"),
+            (route("BeforeLunch", ""), "BeforeLunch is not a hook event this tool knows"),
+            (route("PreToolUse", "(?<tool>Bash)"), compiled),
+            (route("PreToolUse", "Bash", command=""), "it has no command, so it never runs"),
+        ):
+            with self.subTest(why=why):
+                status, reason = verdict(found)
+                self.assertEqual(status, "unaccounted")
+                self.assertIn(why, reason)
+                self.assertTrue(failed(check([found])))
 
-    def test_a_matcher_python_cannot_compile_is_unaccounted_with_the_reason(self) -> None:
-        state, reason = status(route("PreToolUse", "(?<tool>Bash)"))
-        self.assertEqual(state, "unaccounted")
-        self.assertIn("not a regular expression Python can evaluate", reason)
-
-    def test_an_unknown_event_is_unaccounted(self) -> None:
-        self.assertEqual(status(route("BeforeLunch", ""))[0], "unaccounted")
+    def test_a_matcher_is_not_read_for_an_event_that_takes_none(self) -> None:
+        self.assertEqual(verdict(route("Stop", "(?<tool>Bash)"))[0], "reached")
 
 
-class Budget(unittest.TestCase):
+class TestBudget(unittest.TestCase):
     def test_a_timeout_longer_than_the_budget_is_over_budget_and_fails(self) -> None:
         findings = check([route("PreToolUse", "Bash", timeout=60)])
         self.assertEqual(findings[0].status, "over-budget")
-        self.assertIn("60", findings[0].reason)
+        self.assertIn("its timeout is 60s but the bridge gives all hooks", findings[0].reason)
         self.assertTrue(failed(findings))
 
-    def test_a_timeout_inside_the_budget_or_none_set_is_reached(self) -> None:
-        for handler in ({"timeout": 10}, {}):
-            with self.subTest(handler=handler):
-                self.assertEqual(status(route("PreToolUse", "Bash", **handler))[0], "reached")
+    def test_a_timeout_too_long_for_a_clock_is_over_budget_too(self) -> None:
+        self.assertEqual(verdict(route("Stop", "", timeout=10**400))[0], "over-budget")
+
+    def test_a_timeout_inside_the_budget_or_none_is_reached(self) -> None:
+        cases: list[dict[str, Any]] = [{"timeout": 10}, {"timeout": -5}, {}]
+        for fields in cases:
+            with self.subTest(fields=fields):
+                self.assertEqual(verdict(route("PreToolUse", "Bash", **fields))[0], "reached")
 
     def test_the_budget_can_be_named_and_session_end_has_its_own_short_one(self) -> None:
-        self.assertEqual(check([route("PreToolUse", "Bash", timeout=60)], budget=90)[0].status, "reached")
-        self.assertEqual(status(route("SessionEnd", "", timeout=5))[0], "over-budget")
+        slow = route("PreToolUse", "Bash", timeout=60)
+        self.assertEqual(check([slow], budget=90)[0].status, "reached")
+        self.assertEqual(verdict(route("SessionEnd", "", timeout=5))[0], "over-budget")
 
     def test_an_over_budget_route_can_be_accepted(self) -> None:
-        accepted = [{"event": "PreToolUse", "matcher": "Bash", "command": "check.sh", "reason": "slow but advisory"}]
+        accepted = [accept("PreToolUse", "Bash", "slow but advisory")]
         findings = check([route("PreToolUse", "Bash", timeout=60)], accepted)
-        self.assertEqual((findings[0].status, findings[0].reason), ("accepted", "slow but advisory"))
+        self.assertEqual(findings[0][0::4], ("accepted", "slow but advisory"))
         self.assertFalse(failed(findings))
 
-    def test_the_command_takes_the_same_budget_option_as_hook(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = os.path.join(tmp, "settings.json")
-            with open(settings, "w") as fh:
-                json.dump({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-                    {"type": "command", "command": "slow.sh", "timeout": 60}]}]}}, fh)
-            base = [sys.executable, "-m", "codex_hook_bridge", "parity", "--settings", settings]
-            proc = subprocess.run(base, capture_output=True, text=True, cwd=ROOT)
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("OVER-BUDGET", proc.stdout)
-            proc = subprocess.run(base + ["--budget", "90"], capture_output=True, text=True, cwd=ROOT)
-            self.assertEqual(proc.returncode, 0)
 
-
-class AcceptFile(unittest.TestCase):
+class TestAccepting(ScratchCase):
     def test_an_accepted_route_counts_as_accounted_with_its_reason(self) -> None:
-        accepted = [{"event": "PreToolUse", "matcher": "Deploy", "command": "check.sh", "reason": "our own tool"}]
-        findings = check([route("PreToolUse", "Deploy")], accepted)
-        self.assertEqual((findings[0].status, findings[0].reason), ("accepted", "our own tool"))
+        findings = check(
+            [route("PreToolUse", "Deploy")], [accept("PreToolUse", "Deploy", "our own tool")]
+        )
+        self.assertEqual(findings[0][0::4], ("accepted", "our own tool"))
         self.assertFalse(failed(findings))
 
     def test_accepting_a_reachable_route_is_reported_stale(self) -> None:
-        accepted = [{"event": "PreToolUse", "matcher": "Bash", "command": "check.sh", "reason": "x"}]
-        findings = check([route("PreToolUse", "Bash")], accepted)
+        findings = check([route("PreToolUse", "Bash")], [accept("PreToolUse", "Bash", "x")])
         self.assertEqual(findings[0].status, "stale-acceptance")
         self.assertTrue(failed(findings))
 
     def test_accepting_a_route_that_no_longer_exists_is_reported_gone(self) -> None:
-        accepted = [{"event": "Stop", "matcher": "", "command": "old.sh", "reason": "x"}]
-        findings = check([], accepted)
-        self.assertEqual([f.status for f in findings], ["gone"])
+        findings = check([], [accept("Stop", "", "x", command="old.sh")])
+        self.assertEqual([finding.status for finding in findings], ["gone"])
+        self.assertIn("0 routes: 1 gone", render(findings))
+
+    def test_an_accept_file_may_leave_the_matcher_out(self) -> None:
+        for entry in (
+            {"event": "Notification", "command": "n.sh", "reason": "x"},
+            {"event": "Notification", "matcher": None, "command": "n.sh", "reason": "x"},
+        ):
+            with self.subTest(entry=entry):
+                accepted = load_accepted(self.write("accept.json", [entry]))
+                found = route("Notification", "", command="n.sh")
+                self.assertEqual(verdict(found, *accepted), ("accepted", "x"))
+
+    def test_an_accept_file_with_anything_else_in_it_is_an_error(self) -> None:
+        good = dict(accept("Stop", "", "x"))
+        wrong: list[object] = [{}, [5], ["x"], [[]]]
+        wrong += [[{**good, field: 5}] for field in good]
+        wrong += [[{**good, "event": None}], [{**good, "reason": " "}]]
+        for content in wrong:
+            with self.subTest(content=content), self.assertRaises(SettingsError) as caught:
+                load_accepted(self.write("accept.json", content))
+            self.assertIn("must be a JSON list of objects with event", str(caught.exception))
+
+    def test_a_route_accepted_twice_is_an_error(self) -> None:
+        twice = [accept("PreToolUse", "Deploy", "one"), accept("PreToolUse", "Deploy", "two")]
+        with self.assertRaises(SettingsError) as caught:
+            load_accepted(self.write("accept.json", twice))
+        self.assertIn("accepts PreToolUse [Deploy]: check.sh 2 times", str(caught.exception))
 
 
-class Report(unittest.TestCase):
+class TestReport(ScratchCase):
     def test_the_report_names_each_route_its_reason_and_the_counts(self) -> None:
-        text = render(check([route("PreToolUse", "Bash", "guard.sh"), route("PreToolUse", "Deploy", "d.sh")]))
-        self.assertEqual(text.splitlines(), [
-            "reached      PreToolUse [Bash]: guard.sh",
-            "             via Bash",
-            "UNACCOUNTED  PreToolUse [Deploy]: d.sh",
-            "             matches no tool a Codex call is translated to",
-            "2 routes: 1 reached, 1 unaccounted (managed-policy and plugin hooks are not read)",
-        ])
+        guard, deploy = (
+            route("PreToolUse", "Bash", "guard.sh"),
+            route("PreToolUse", "Deploy", "d.sh"),
+        )
+        self.assertEqual(
+            render(check([guard, deploy])).splitlines(),
+            [
+                "reached      PreToolUse [Bash]: guard.sh",
+                "             via Bash",
+                "UNACCOUNTED  PreToolUse [Deploy]: d.sh",
+                "             matches no tool a Codex call is translated to",
+                "2 routes: 1 reached, 1 unaccounted (managed-policy and plugin hooks are not read)",
+            ],
+        )
+        self.assertIn("1 route: 1 reached (", render(check([guard])))
+        self.assertIn("0 routes: none (", render([]))
+
+    def test_a_command_cannot_draw_lines_of_its_own(self) -> None:
+        text = render(check([route("Stop", "", "a.sh\nreached      Stop: b.sh\x1b[2K")]))
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertIn(r"Stop: a.sh\nreached      Stop: b.sh\x1b[2K", text)
 
     def test_the_command_exits_1_on_an_unaccounted_route_and_0_once_accepted(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = os.path.join(tmp, "settings.json")
-            with open(settings, "w") as fh:
-                json.dump({"hooks": {"PreToolUse": [{"matcher": "Deploy", "hooks": [
-                    {"type": "command", "command": "d.sh"}]}]}}, fh)
-            base = [sys.executable, "-m", "codex_hook_bridge", "parity", "--settings", settings]
-            proc = subprocess.run(base + ["--json"], capture_output=True, text=True, cwd=ROOT)
-            self.assertEqual(proc.returncode, 1)
-            report = json.loads(proc.stdout)
-            self.assertFalse(report["ok"])
-            self.assertEqual(report["not_read"], ["managed policy settings", "plugin hooks",
-                                                  "skill and subagent frontmatter hooks"])
-            accept = os.path.join(tmp, "accept.json")
-            with open(accept, "w") as fh:
-                json.dump([{"event": "PreToolUse", "matcher": "Deploy", "command": "d.sh", "reason": "ours"}], fh)
-            proc = subprocess.run(base + ["--accept", accept], capture_output=True, text=True, cwd=ROOT)
-            self.assertEqual(proc.returncode, 0)
+        path = self.write("s.json", settings("PreToolUse", "d.sh", matcher="Deploy"))
+        done = self.bridge("parity", "--settings", path, "--json")
+        report = json.loads(done.stdout)
+        self.assertEqual((done.returncode, report["ok"]), (1, False))
+        self.assertEqual(report["routes"][0]["status"], "unaccounted")
+        self.assertEqual(
+            report["not_read"],
+            ["managed policy settings", "plugin hooks", "skill and subagent frontmatter hooks"],
+        )
+        accepted = self.write("a.json", [accept("PreToolUse", "Deploy", "ours", command="d.sh")])
+        done = self.bridge("parity", "--settings", path, "--accept", accepted)
+        self.assertEqual(done.returncode, 0)
+
+    def test_the_command_takes_the_same_budget_option_as_hook(self) -> None:
+        slow = {"type": "command", "command": "slow.sh", "timeout": 60}
+        path = self.write("s.json", settings("PreToolUse", slow, matcher="Bash"))
+        done = self.bridge("parity", "--settings", path)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("OVER-BUDGET", done.stdout)
+        self.assertEqual(self.bridge("parity", "--settings", path, "--budget", "90").returncode, 0)
+
+    def test_the_command_reads_the_project_it_runs_in(self) -> None:
+        self.write(".claude/settings.json", settings("Stop", "a.sh"))
+        self.assertIn("Stop: a.sh", self.bridge("parity").stdout)
 
 
 if __name__ == "__main__":

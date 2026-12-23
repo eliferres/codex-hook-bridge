@@ -21,5 +21,8 @@ codex-hook-bridge = "codex_hook_bridge:main"
 [tool.setuptools]
 packages = ["codex_hook_bridge"]
 
+[tool.setuptools.package-data]
+codex_hook_bridge = ["py.typed"]
+
 [tool.setuptools.dynamic]
-version = { attr = "codex_hook_bridge.__version__" }
+version = { attr = "codex_hook_bridge.version.__version__" }

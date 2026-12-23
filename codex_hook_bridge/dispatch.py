@@ -1,286 +1,179 @@
-"""Run the matching Claude Code hooks over a Codex call and answer Codex.
+"""Put a Codex call before the Claude Code hooks it matches, and answer Codex for them."""
 
-The answers are read the way Claude Code reads them (exit 2 blocks with
-stderr; a JSON `permissionDecision`, `decision: "block"` or `continue: false`
-blocks with its reason; `additionalContext` and plain text on the context
-events add context) and written back in the shapes Codex documents for each
-event.
-"""
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import signal
-import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import List, NamedTuple, Optional, Tuple
+from collections.abc import Iterator, Sequence
+from typing import Any, NamedTuple
 
-from .settings import Route, handler_key
+from .display import notice
+from .events import DEFAULT_BUDGET, EVENTS, STOP_EVENTS, TOOL_EVENTS, time_allowed
+from .handlers import Handler, read_handler
+from .reply import Answer, reply
+from .runner import Ending, HookRunner, Job
+from .settings import Route
+from .timelimit import OutOfTime, time_limit
 from .translate import Untranslatable, matcher_error, matcher_fits, translate
+from .verdict import Verdict, read_verdict
 
-TOOL_EVENTS = ("PreToolUse", "PostToolUse")
-# Events Codex fires that Claude Code also has, with the payload field each
-# event's matcher is tested against. None: the event takes no matcher.
-BRIDGED_EVENTS = {
-    "PreToolUse": "tool_name", "PostToolUse": "tool_name",
-    "SessionStart": "source", "SessionEnd": "reason",
-    "PreCompact": "trigger", "PostCompact": "trigger",
-    "SubagentStart": "agent_type", "SubagentStop": "agent_type",
-    "UserPromptSubmit": None, "Stop": None,
-}
-# Where a refusal stops something. On the other bridged events Claude Code
-# shows a hook's exit-2 message to the user and carries on, so the bridge does too.
-BLOCKING_EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "PreCompact")
-# Events whose Codex output accepts hookSpecificOutput.additionalContext.
-CONTEXT_EVENTS = ("PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "SubagentStart")
-# Events where Claude Code adds a hook's plain-text stdout to the model's context.
-PLAIN_TEXT_CONTEXT_EVENTS = ("SessionStart", "UserPromptSubmit")
-DEFAULT_HANDLER_TIMEOUT = 600.0   # seconds, Claude Code's default for a command hook
-DEFAULT_BUDGET = 25.0             # seconds for all hooks of one call, inside Codex's 30-second hook timeout
-SESSION_END_BUDGET = 2.5          # Codex allows SessionEnd hooks three seconds at most
-ASK_NOTE = "[the hook asked for approval; Codex hooks have no approval prompt, so the call is refused] "
+DEFAULT_TIMEOUT = 600.0  # seconds, Claude Code's own for a command hook
 
 
-class Job(NamedTuple):
-    payload: dict
-    route: Route
+class _Unjudged(Exception):
+    """The call could not be put before its hooks."""
 
 
-class Result(NamedTuple):
-    returncode: int
-    stdout: str
-    stderr: str
-    timed_out: bool
+class _Run(NamedTuple):
+    """One hook to run over one Claude Code payload."""
+
+    hook: Handler
+    payload: dict[str, Any]
 
 
-class Answer(NamedTuple):
-    stdout: str
-    stderr: str
-    exit_code: int
+def _unjudged(event: str, reason: str) -> Verdict:
+    """Refuse a call no hook could judge: let through, it would be a call no guard has checked."""
+    if event in STOP_EVENTS:  # there a refusal would only keep the session going
+        return Verdict(failure=notice(reason))
+    return Verdict(refusal=notice(reason))
 
 
-def jobs_for(event: str, payload: dict, routes: List[Route]) -> List[Job]:
-    """Each (Claude-shaped payload, route) pair to run for one Codex call.
+def _matcher_problems(event: str, routes: Sequence[Route]) -> list[Verdict]:
+    """List the matchers Python cannot evaluate; nothing fits them, so their hooks do not run."""
+    if not EVENTS[event].matched_on:
+        return []
+    problems = []
+    for matcher in dict.fromkeys(route.matcher for route in routes):
+        error = matcher_error(matcher)
+        if error:
+            what = f"matcher {matcher!r} is not a regular expression Python can evaluate ({error})"
+            problems.append(Verdict(failure=notice(f"{what}; its hooks did not run")))
+    return problems
 
-    A tool call is translated first and each translated payload meets the
-    routes whose matcher selects its tool name, a match-all matcher included,
-    so every file a patch touches is judged. The same handler never runs
-    twice on one payload, which is how Claude Code treats a handler defined
-    in two settings files.
+
+def _named_hook(route: Route) -> Handler:
+    hook = read_handler(route.handler)
+    return hook if hook.name else hook._replace(name=f"a hook in {route.source}")
+
+
+def _hooks_for(
+    event: str, call: dict[str, Any], hooks: Sequence[tuple[str, Handler]]
+) -> list[Handler]:
+    """Return the command hooks whose matcher fits a call, each one once."""
+    field = EVENTS[event].matched_on
+    value = str(call.get(field) or "")
+    fitting = [hook for matcher, hook in hooks if not field or matcher_fits(matcher, value)]
+    return [hook for hook in dict.fromkeys(fitting) if hook.kind == "command"]
+
+
+def _matching_runs(event: str, payload: dict[str, Any], routes: Sequence[Route]) -> list[_Run]:
+    """Pair every hook with each payload it matches.
+
+    A tool call is translated first, and each payload that gives meets the hooks for its own tool
+    name, so every file a patch touches is judged. The same handler never runs twice on one
+    payload, which is how Claude Code treats a handler defined in two settings files.
     """
-    routes = [r for r in routes if r.event == event]
-    field = BRIDGED_EVENTS.get(event)
-    if event not in TOOL_EVENTS:
-        value = str(payload.get(field) or "") if field else ""
-        out, seen = [], set()
-        for r in routes:
-            key = handler_key(r.handler)
-            if key not in seen and (field is None or matcher_fits(r.matcher, value)):
-                seen.add(key)
-                out.append(Job(payload, r))
-        return out
-    out, seen = [], set()
-    for index, p in enumerate(translate(payload)):
-        for r in routes:
-            key = (index, handler_key(r.handler))
-            if key in seen or not matcher_fits(r.matcher, str(p.get("tool_name") or "")):
-                continue
-            seen.add(key)
-            out.append(Job(p, r))
-    return out
+    hooks = [(route.matcher, _named_hook(route)) for route in routes]
+    calls = translate(payload) if event in TOOL_EVENTS else [payload]
+    return [_Run(hook, call) for call in calls for hook in _hooks_for(event, call, hooks)]
 
 
-def _shell() -> List[str]:
-    bash = shutil.which("bash")
-    return [bash, "-c"] if bash else ["/bin/sh", "-c"]
-
-
-def run_handler(command: str, payload: dict, timeout: float, env: dict) -> Result:
-    """Run one hook command with the payload as JSON on stdin."""
-    if timeout <= 0:
-        return Result(0, "", "", True)
+def _plan(
+    event: str, payload: dict[str, Any], routes: Sequence[Route], seconds: float
+) -> tuple[list[_Run], list[Verdict]]:
+    """Work out which hooks to run, and what is wrong with the matchers of the others."""
     try:
-        # Its own process group, so a timeout also stops whatever the hook started.
-        proc = subprocess.Popen(_shell() + [command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, encoding="utf-8", errors="replace", env=env,
-                                start_new_session=True)
-    except OSError as exc:
-        return Result(1, "", "could not start: %s" % exc, False)
+        with time_limit(seconds):
+            return _matching_runs(event, payload, routes), _matcher_problems(event, routes)
+    except Untranslatable as error:
+        raise _Unjudged(str(error)) from None
+    except OutOfTime:
+        raise _Unjudged("the call takes longer to read than its hooks have to run") from None
+    except Exception as error:  # whatever went wrong, the call must not pass unread
+        what = f"{type(error).__name__}: {error}"
+        raise _Unjudged(f"the call could not be read ({what})") from error
+
+
+def _call_folder(payload: dict[str, Any]) -> str:
+    """Return the payload's cwd, or "" when no environment variable could hold it."""
+    folder = str(payload.get("cwd") or "")
     try:
-        out, err = proc.communicate(json.dumps(payload, ensure_ascii=False), timeout=timeout)
-        return Result(proc.returncode, out, err, False)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.communicate()
-        return Result(0, "", "", True)
+        return "" if b"\0" in os.fsencode(folder) else folder
+    except UnicodeEncodeError:
+        return ""
 
 
-def read_verdict(event: str, result: Result) -> Tuple[str, str]:
-    """('stop', reason) | ('block', reason) | ('context', text) | ('message', text) | ('', '')
-    for one hook's answer. `continue: false` is 'stop': in Claude Code it ends
-    processing outright and takes precedence over any decision."""
-    out = (result.stdout or "").strip()
-    parsed = None
-    if out.startswith("{") and out.endswith("}"):
-        try:
-            parsed = json.loads(out)
-        except ValueError:
-            parsed = None
-    if not isinstance(parsed, dict):
-        parsed = None
+def _environment(project: str) -> dict[str, str]:
+    """Return the environment of a hook: the bridge's own and two variables more.
 
-    stop_reason = ""
-    block_reason = ""
-    context = ""
-    message = ""
-    if parsed is not None:
-        specific = parsed.get("hookSpecificOutput") or {}
-        if not isinstance(specific, dict):
-            specific = {}
-        decision = str(specific.get("permissionDecision") or "").lower()
-        if parsed.get("continue") is False:
-            stop_reason = str(parsed.get("stopReason") or parsed.get("reason") or "stopped by hook")
-        if decision in ("deny", "ask"):
-            reason = specific.get("permissionDecisionReason") or parsed.get("reason") or decision
-            block_reason = (ASK_NOTE if decision == "ask" else "") + str(reason)
-        elif str(parsed.get("decision") or "").lower() == "block":
-            block_reason = str(parsed.get("reason") or "blocked by hook")
-        context = str(specific.get("additionalContext") or "")
-        message = str(parsed.get("systemMessage") or "")
-
-    if stop_reason:
-        return "stop", stop_reason
-    if result.returncode == 2:
-        return "block", block_reason or (result.stderr or result.stdout or "blocked by hook").strip()
-    if block_reason:
-        return "block", block_reason
-    if context:
-        return "context", context
-    if message:
-        return "message", message
-    if parsed is None and result.returncode == 0 and out and event in PLAIN_TEXT_CONTEXT_EVENTS:
-        return "context", out
-    return "", ""
-
-
-def answer(event: str, blocks: List[str], contexts: List[str], messages: List[str],
-           stops: Optional[List[str]] = None) -> Answer:
-    """The bridge's own reply to Codex, in the shape Codex documents for `event`."""
-    if stops and event in ("Stop", "SubagentStop"):
-        # Passed through: Codex reads {"decision": "block"} here as "keep going
-        # with this as a new prompt", the opposite of what continue: false asks.
-        return Answer(json.dumps({"continue": False, "stopReason": "\n\n".join(stops)}), "", 0)
-    blocks = blocks + list(stops or [])
-    if blocks and event not in BLOCKING_EVENTS:
-        messages = messages + blocks   # shown to the user; nothing to stop
-        blocks = []
-    if blocks:
-        reason = "\n\n".join(blocks)
-        if event in ("Stop", "SubagentStop"):
-            # Codex wants JSON from these events; block means "keep going with this prompt"
-            return Answer(json.dumps({"decision": "block", "reason": reason}), "", 0)
-        if event == "PreCompact":
-            return Answer(json.dumps({"continue": False, "stopReason": reason}), "", 0)
-        return Answer("", reason + "\n", 2)
-    reply: dict = {}
-    if contexts and event in CONTEXT_EVENTS:
-        reply["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": "\n\n".join(contexts)}
-    elif contexts:
-        messages = messages + contexts
-    if messages:
-        reply["systemMessage"] = "\n\n".join(messages)
-    return Answer(json.dumps(reply) if reply else "", "", 0)
-
-
-def hook_env(payload: dict, project_dir: str = "") -> dict:
-    """The environment a hook runs in: the bridge's own, plus CLAUDE_PROJECT_DIR
-    (the project folder whose settings were read, else the payload's cwd) and
-    a marker a hook can test to know it is running under Codex."""
-    env = dict(os.environ, CODEX_HOOK_BRIDGE="1")
-    project = project_dir or str(payload.get("cwd") or "")
+    CLAUDE_PROJECT_DIR is the project folder, as in Claude Code. CODEX_HOOK_BRIDGE lets a hook know
+    that it runs under Codex.
+    """
+    env = {**os.environ, "CODEX_HOOK_BRIDGE": "1"}
     if project:
         env["CLAUDE_PROJECT_DIR"] = project
     return env
 
 
-def run_hook(payload: dict, routes: List[Route], event: Optional[str] = None,
-             budget: float = DEFAULT_BUDGET, transcript_path: str = "", project_dir: str = "") -> Answer:
-    """Translate one Codex hook payload, run every matching Claude Code hook in
-    parallel inside `budget` seconds, and return the reply for Codex.
+def _jobs(runs: Sequence[_Run], project: str) -> Iterator[Job]:
+    """Prepare each run when its turn comes; the payloads of a large call fill memory at once."""
+    shell = shutil.which("bash") or "/bin/sh"
+    for hook, payload in runs:
+        if hook.args is None:
+            argv = [shell, "-c", hook.command]
+        else:  # no shell to expand Claude Code's placeholder for the project folder
+            words = (hook.command, *hook.args)
+            argv = [word.replace("${CLAUDE_PROJECT_DIR}", project) for word in words]
+        text = json.dumps(payload, ensure_ascii=False)
+        # Half of a surrogate pair is not UTF-8; backslashreplace writes it as JSON's own escape.
+        yield Job(argv, text.encode("utf-8", "backslashreplace"), hook.timeout or DEFAULT_TIMEOUT)
 
-    A hook that times out, crashes or exits with a code other than 0 and 2 is
-    a non-blocking error, as in Claude Code: it is reported on stderr and the
-    call proceeds.
-    """
-    event = event or str(payload.get("hook_event_name") or "")
-    if event not in BRIDGED_EVENTS:
-        return Answer("", "", 0)
-    started = time.monotonic()
-    notices = []
-    matched_events = [event] if BRIDGED_EVENTS[event] else []   # Stop and UserPromptSubmit ignore matchers
-    for matcher in dict.fromkeys(r.matcher for r in routes if r.event in matched_events):
-        error = matcher_error(matcher)
-        if error:
-            notices.append("codex-hook-bridge: matcher %r is not a regular expression Python can evaluate "
-                           "(%s); its hooks did not run" % (matcher, error))
-    if event == "SessionEnd":
-        budget = min(budget, SESSION_END_BUDGET)
+
+def _judge(event: str, runs: Sequence[_Run], deadline: float, project: str) -> list[Verdict]:
+    """Run the hooks, and return what each one had to say."""
+    broken = [run.hook for run in runs if run.hook.problem]
+    runs = [run for run in runs if not run.hook.problem]
+    runner = HookRunner(_environment(project), deadline)
     try:
-        jobs = jobs_for(event, payload, routes)
-    except Untranslatable as exc:
-        if not any(r.event == event for r in routes):
-            return Answer("", "", 0)   # no hook would have judged it either way
-        # Refused rather than passed: a call no hook could read is a call no guard checked.
-        return answer(event, ["codex-hook-bridge: %s" % exc], [], [])
-    if not jobs:
-        return Answer("", "".join(n + "\n" for n in notices), 0)
-    env = hook_env(payload, project_dir)
+        endings = runner.run(_jobs(runs, project))
+    except RecursionError:
+        raise _Unjudged("the call is nested too deep to hand to its hooks") from None
+    verdicts = [read_verdict(event, runs[place].hook, endings[place]) for place in sorted(endings)]
+    verdicts += [
+        read_verdict(event, hook, Ending(problem=f"could not start: {hook.problem}"))
+        for hook in broken
+    ]
+    missing = len(runs) - len(endings)
+    if missing:
+        why = "the bridge was interrupted" if runner.interrupted else "the call's time ran out"
+        reason = f"{why} before {missing} of {len(runs)} hook runs could answer"
+        verdicts.append(_unjudged(event, reason))
+    return verdicts
 
-    def run(job: Job) -> Result:
-        handler = job.route.handler
-        try:
-            limit = float(handler.get("timeout") or DEFAULT_HANDLER_TIMEOUT)
-        except (TypeError, ValueError):
-            limit = DEFAULT_HANDLER_TIMEOUT
-        left = min(limit, budget - (time.monotonic() - started))
-        hook_payload = dict(job.payload, transcript_path=transcript_path) if transcript_path else job.payload
-        return run_handler(str(handler.get("command") or ""), hook_payload, left, env)
 
-    runnable = [j for j in jobs if j.route.handler.get("type", "command") == "command"
-                and j.route.handler.get("command")]
-    # One worker per hook: a cap would let slow hooks hold a fast guard past the budget.
-    with ThreadPoolExecutor(max_workers=max(1, len(runnable))) as pool:
-        results = list(pool.map(run, runnable))
+def run_hook(
+    payload: dict[str, Any],
+    routes: Sequence[Route],
+    budget: float = DEFAULT_BUDGET,
+    project_dir: str = "",
+    problems: Sequence[str] = (),
+) -> Answer:
+    """Run every hook a Codex payload matches, inside `budget` seconds, and return the reply.
 
-    stops, blocks, contexts, messages = [], [], [], []
-    for job, result in zip(runnable, results):
-        command = str(job.route.handler.get("command"))
-        if result.timed_out:
-            notices.append("codex-hook-bridge: %s timed out; treated as a non-blocking error" % command)
-            continue
-        kind, text = read_verdict(event, result)
-        if kind == "stop":
-            stops.append(text)
-        elif kind == "block":
-            blocks.append(text)
-        elif kind == "context":
-            contexts.append(text)
-        elif kind == "message":
-            messages.append(text)
-        elif result.returncode not in (0, 2):
-            # Non-blocking, as in Claude Code, but never silent: a hook that
-            # could not start (126, 127) is named as such.
-            detail = (result.stderr or "").strip().splitlines()
-            what = "could not start" if result.returncode in (126, 127) or result.stderr.startswith(
-                "could not start") else "exited %d" % result.returncode
-            notices.append("codex-hook-bridge: %s %s%s; the call was not blocked" % (
-                command, what, (": " + detail[-1]) if detail else ""))
-    reply = answer(event, blocks, contexts, messages, stops)
-    if notices:
-        reply = reply._replace(stderr=reply.stderr + "\n".join(notices) + "\n")
-    return reply
+    Hooks see `project_dir` as their project, or without one the payload's cwd. The reply also
+    names the `problems` that were found on the way here. For the main thread only.
+    """
+    event = str(payload.get("hook_event_name") or "")
+    routes = [route for route in routes if route.event == event]
+    failures = [Verdict(failure=notice(problem)) for problem in problems]
+    if event not in EVENTS or not routes:
+        return reply(event, failures)
+    deadline = time.monotonic() + time_allowed(event, budget)
+    try:
+        runs, unfit = _plan(event, payload, routes, deadline - time.monotonic())
+        verdicts = _judge(event, runs, deadline, project_dir or _call_folder(payload)) + unfit
+    except _Unjudged as error:
+        verdicts = [_unjudged(event, str(error))]
+    return reply(event, verdicts + failures)

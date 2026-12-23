@@ -1,315 +1,302 @@
-"""The command line, run as a subprocess the way Codex runs it."""
+"""The command line, run the way Codex runs it."""
+
 from __future__ import annotations
 
+import io
 import json
 import os
-import shlex
 import subprocess
 import sys
-import tempfile
 import unittest
+from contextlib import redirect_stderr
+from typing import Any
+from unittest import mock
 
-from codex_hook_bridge import __version__
-from codex_hook_bridge.translate import translate
+from scratch import REFUSE, ScratchCase, say, settings
+from session_log import meta
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIXTURE = os.path.join(ROOT, "tests", "fixtures", "hook.py")
+from codex_hook_bridge import __version__, cli
+from codex_hook_bridge.translate import COMMAND_MAX
 
-
-def cli(args: list, stdin: str = "", env: dict = None) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-m", "codex_hook_bridge"] + args, input=stdin,
-                          capture_output=True, text=True, cwd=ROOT, env=dict(os.environ, **(env or {})))
+DEEP = "[" * 200_000 + "]" * 200_000
 
 
-class CommandLine(unittest.TestCase):
+def call(command: str = "ls", **fields: object) -> dict[str, Any]:
+    tool_input = {"command": command}
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": tool_input}
+    return {**payload, **fields}
+
+
+class HookCase(ScratchCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.settings = os.path.join(self.tmp.name, "settings.json")
-        command = '"%s" "%s" guard exit2' % (sys.executable, FIXTURE)
-        with open(self.settings, "w") as fh:
-            json.dump({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-                {"type": "command", "command": command}]}]}}, fh)
+        super().setUp()
+        self.guard = self.write("guard.json", settings("PreToolUse", REFUSE, matcher="Bash"))
 
+    def assert_refused(self, done: subprocess.CompletedProcess[str], why: str) -> None:
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (2, "", f"{why}\n"))
+
+    def assert_failed(
+        self, done: subprocess.CompletedProcess[str], why: str, code: int = 1
+    ) -> None:
+        """Fail unless the bridge gave up with one line of its own."""
+        self.assertEqual((done.returncode, done.stdout), (code, ""), done.stderr)
+        self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+        self.assertTrue(done.stderr.startswith("codex-hook-bridge: "), done.stderr)
+        self.assertIn(why, done.stderr)
+
+
+class TestCommandLine(HookCase):
     def test_version_prints_the_command_and_version(self) -> None:
-        proc = cli(["--version"])
-        self.assertEqual((proc.returncode, proc.stdout), (0, "codex-hook-bridge %s\n" % __version__))
+        done = self.bridge("--version")
+        self.assertEqual((done.returncode, done.stdout), (0, f"codex-hook-bridge {__version__}\n"))
 
     def test_no_command_is_a_usage_error(self) -> None:
-        self.assertEqual(cli([]).returncode, 2)
-
-    def test_hook_refuses_with_exit_2_and_the_hooks_reason(self) -> None:
-        payload = {"hook_event_name": "PreToolUse", "cwd": self.tmp.name, "tool_name": "Bash",
-                   "tool_input": {"command": "rm -rf build"}}
-        proc = cli(["hook", "--settings", self.settings], json.dumps(payload))
-        self.assertEqual((proc.returncode, proc.stderr), (2, "refused by guard\n"))
-
-    def test_hook_reads_the_project_settings_from_the_payload_cwd(self) -> None:
-        os.makedirs(os.path.join(self.tmp.name, ".claude"))
-        os.rename(self.settings, os.path.join(self.tmp.name, ".claude", "settings.json"))
-        payload = {"hook_event_name": "PreToolUse", "cwd": self.tmp.name, "tool_name": "Bash",
-                   "tool_input": {"command": "ls"}}
-        proc = cli(["hook"], json.dumps(payload), env={"CLAUDE_CONFIG_DIR": os.path.join(self.tmp.name, "none")})
-        self.assertEqual(proc.returncode, 2)
-
-    def test_hooks_get_the_claude_shaped_copy_of_a_codex_session_log(self) -> None:
-        log = os.path.join(self.tmp.name, "rollout.jsonl")
-        with open(log, "w") as fh:
-            fh.write(json.dumps({"type": "session_meta", "payload": {"id": "sess-1"}}) + "\n")
-        command = '"%s" "%s" seen allow' % (sys.executable, FIXTURE)
-        with open(self.settings, "w") as fh:
-            json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}, fh)
-        state = os.path.join(self.tmp.name, "state")
-        payload = {"hook_event_name": "Stop", "transcript_path": log}
-        cli(["hook", "--settings", self.settings, "--state-dir", state], json.dumps(payload),
-            env={"HOOK_RECORD_DIR": self.tmp.name})
-        with open(os.path.join(self.tmp.name, "seen.jsonl")) as fh:
-            seen = json.loads(fh.readline())
-        self.assertEqual(seen["transcript_path"], os.path.join(state, "sess-1.jsonl"))
-
-    def test_project_dir_is_the_claude_project_dir_hooks_see(self) -> None:
-        project = os.path.join(self.tmp.name, "project")
-        os.makedirs(os.path.join(project, ".claude"))
-        hook = os.path.join(project, ".claude", "guard.py")
-        with open(hook, "w") as fh:
-            fh.write("import sys\nsys.stderr.write('guarded\\n')\nsys.exit(2)\n")
-        with open(os.path.join(project, ".claude", "settings.json"), "w") as fh:
-            json.dump({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-                {"type": "command", "command": '"%s" "$CLAUDE_PROJECT_DIR/.claude/guard.py"' % sys.executable}]}]}}, fh)
-        payload = {"hook_event_name": "PreToolUse", "cwd": os.path.join(project, "src"), "tool_name": "Bash",
-                   "tool_input": {"command": "ls"}}
-        proc = cli(["hook", "--project-dir", project], json.dumps(payload),
-                   env={"CLAUDE_CONFIG_DIR": os.path.join(self.tmp.name, "none")})
-        self.assertEqual((proc.returncode, proc.stderr), (2, "guarded\n"))
-
-    def test_a_broken_settings_file_in_hook_mode_is_skipped_and_named_and_the_others_still_guard(self) -> None:
-        broken = os.path.join(self.tmp.name, "broken.json")
-        with open(broken, "w") as fh:
-            fh.write("{oops")
-        payload = {"hook_event_name": "PreToolUse", "cwd": self.tmp.name, "tool_name": "Bash",
-                   "tool_input": {"command": "ls"}}
-        proc = cli(["hook", "--settings", broken, "--settings", self.settings], json.dumps(payload))
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("refused by guard", proc.stderr)
-        self.assertIn("broken.json is not valid JSON", proc.stderr)
-
-    def test_a_broken_settings_file_alone_is_named_and_the_call_proceeds(self) -> None:
-        with open(self.settings, "w") as fh:
-            fh.write("{oops")
-        proc = cli(["hook", "--settings", self.settings], '{"hook_event_name": "Stop"}')
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(len(proc.stderr.splitlines()), 1)
-        self.assertIn("is not valid JSON", proc.stderr)
-
-    def test_translate_refuses_a_command_too_long_to_read_in_one_line_and_exit_2(self) -> None:
-        from codex_hook_bridge.translate import COMMAND_MAX
-        payload = {"tool_name": "Bash", "tool_input": {"command": "x" * (COMMAND_MAX + 1)}}
-        proc = cli(["translate"], json.dumps(payload))
-        self.assertEqual(proc.returncode, 2)
-        self.assertEqual(len(proc.stderr.splitlines()), 1)
-        self.assertIn("characters long", proc.stderr)
-        self.assertNotIn("internal error", proc.stderr)
-
-    def guard_on(self, prefix: str) -> str:
-        """A settings file whose Write|Edit guard refuses any path under `prefix`."""
-        guard = os.path.join(self.tmp.name, "guard.py")
-        with open(guard, "w") as fh:
-            fh.write("import json, sys\npath = json.load(sys.stdin)['tool_input'].get('file_path', '')\n"
-                     "sys.exit(2 if path.startswith(%r) else 0)\n" % prefix)
-        settings = os.path.join(self.tmp.name, "guarded.json")
-        with open(settings, "w") as fh:
-            json.dump({"hooks": {"PreToolUse": [{"matcher": "Write|Edit", "hooks": [
-                {"type": "command", "command": '"%s" "%s"' % (sys.executable, guard)}]}]}}, fh)
-        return settings
-
-    def test_a_write_through_a_symlinked_folder_meets_a_guard_on_the_real_folder(self) -> None:
-        root = os.path.realpath(self.tmp.name)
-        os.makedirs(os.path.join(root, "secret", "sub"))
-        os.makedirs(os.path.join(root, "app"))
-        os.symlink(os.path.join(root, "secret", "sub"), os.path.join(root, "app", "link"))
-        payload = {"hook_event_name": "PreToolUse", "cwd": os.path.join(root, "app"), "tool_name": "apply_patch",
-                   "tool_input": {"command": "*** Begin Patch\n*** Add File: link/k\n+x\n*** End Patch"}}
-        proc = cli(["hook", "--settings", self.guard_on(os.path.join(root, "secret") + "/")], json.dumps(payload))
-        self.assertEqual(proc.returncode, 2)
-
-    def test_a_guard_on_the_written_path_still_matches_when_a_system_folder_is_a_symlink(self) -> None:
-        # on macOS /etc is a symlink to /private/etc; the written path must still be sent
-        payload = {"hook_event_name": "PreToolUse", "cwd": self.tmp.name, "tool_name": "Bash",
-                   "tool_input": {"command": "echo x > /etc/hosts"}}
-        proc = cli(["hook", "--settings", self.guard_on("/etc/")], json.dumps(payload))
-        self.assertEqual(proc.returncode, 2)
-
-    def test_odd_tool_inputs_never_produce_a_traceback(self) -> None:
-        for tool_input in ({"open": ["https://example.com"]}, {"search_query": "plain"}):
-            payload = {"hook_event_name": "PreToolUse", "tool_name": "web_search", "tool_input": tool_input}
-            proc = cli(["hook", "--settings", self.settings], json.dumps(payload))
-            self.assertNotIn("Traceback", proc.stderr)
-            self.assertEqual(proc.returncode, 0)
-        payload = {"hook_event_name": "PreToolUse", "tool_name": "request_user_input",
-                   "tool_input": {"questions": [{"question": "q", "options": 5}]}}
-        proc = cli(["hook", "--settings", self.settings], json.dumps(payload))
-        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-
-    def test_an_unexpected_error_in_hook_mode_is_one_line_and_exit_1(self) -> None:
-        import io
-        from unittest import mock
-        from codex_hook_bridge import cli as cli_module
-        err = io.StringIO()
-        with mock.patch.object(cli_module, "run_hook", side_effect=RuntimeError("boom")), \
-                mock.patch("sys.stdin", io.StringIO('{"hook_event_name": "Stop"}')), mock.patch("sys.stderr", err):
-            code = cli_module.main(["hook", "--settings", self.settings])
-        self.assertEqual(code, 1)
-        self.assertEqual(err.getvalue(), "codex-hook-bridge: internal error: RuntimeError: boom\n")
+        self.assert_failed(self.bridge(), "a command is required (hook, translate, parity)", 2)
 
     def test_a_bad_option_in_hook_mode_is_one_line_and_exit_1_not_a_refusal(self) -> None:
-        proc = cli(["hook", "--budget", "abc"], '{"hook_event_name": "Stop"}')
-        self.assertEqual(proc.returncode, 1)
-        self.assertEqual(len(proc.stderr.splitlines()), 1)
-        self.assertIn("--budget", proc.stderr)
+        for budget in ("abc", "0", "-5", "nan", "inf"):
+            with self.subTest(budget=budget):
+                done = self.bridge("hook", f"--budget={budget}", stdin={"hook_event_name": "Stop"})
+                self.assert_failed(done, "--budget")
+
+        done = self.bridge("--budget", "5", "hook", stdin={"hook_event_name": "Stop"})
+        self.assert_failed(done, "invalid choice: '5'")
 
     def test_a_bad_option_elsewhere_is_one_line_and_exit_2(self) -> None:
-        proc = cli(["parity", "--bogus"])
-        self.assertEqual(proc.returncode, 2)
-        self.assertEqual(len(proc.stderr.splitlines()), 1)
-
-    def test_translate_prints_one_line_per_payload(self) -> None:
-        payload = {"tool_name": "Bash", "cwd": "/work/app", "tool_input": {"command": "echo hi > a.txt"}}
-        proc = cli(["translate"], json.dumps(payload))
-        self.assertEqual(proc.stdout.splitlines(), ["Bash       echo hi > a.txt",
-                                                    "Write      /work/app/a.txt  [shell-write]"])
-
-    def test_translate_json_prints_the_full_payloads(self) -> None:
-        payload = {"tool_name": "view_image", "cwd": "/w", "tool_input": {"path": "x.png"}}
-        out = json.loads(cli(["translate", "--json"], json.dumps(payload)).stdout)
-        self.assertEqual(out[0]["tool_input"], {"file_path": "/w/x.png"})
-
-    def test_input_that_is_not_json_is_a_usage_error_without_a_traceback(self) -> None:
-        proc = cli(["translate"], "not json")
-        self.assertEqual(proc.returncode, 2)
-        self.assertNotIn("Traceback", proc.stderr)
-        self.assertTrue(proc.stderr.startswith("codex-hook-bridge: stdin is not JSON"))
+        self.assert_failed(self.bridge("parity", "--bogus"), "--bogus", 2)
+        self.assert_failed(self.bridge("parity", "--budget", "hook"), "--budget", 2)
 
 
-
-class GuardedSession(unittest.TestCase):
-    """A session folder app/ with a guard on app/secret/, driven the way Codex
-    sends a shell call: argv ["bash", "-lc", script]."""
+class TestProject(HookCase):
+    """The project is the folder the session started in, wherever a single call runs."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = os.path.realpath(tmp.name)
-        self.app = os.path.join(self.root, "app")
-        for folder in ("app/secret", "app/src", "elsewhere/inner"):
-            os.makedirs(os.path.join(self.root, folder))
-        os.symlink(os.path.join(self.root, "elsewhere", "inner"), os.path.join(self.app, "l2"))
-        guard = os.path.join(self.root, "guard.py")
-        with open(guard, "w") as fh:
-            fh.write("import json, sys\npath = json.load(sys.stdin)['tool_input'].get('file_path', '')\n"
-                     "sys.exit(2 if path.startswith(%r) else 0)\n" % (os.path.join(self.app, "secret") + "/"))
-        self.settings = os.path.join(self.root, "settings.json")
-        with open(self.settings, "w") as fh:
-            json.dump({"hooks": {"PreToolUse": [{"matcher": "Write|Edit", "hooks": [
-                {"type": "command", "command": '"%s" "%s"' % (sys.executable, guard)}]}]}}, fh)
+        super().setUp()
+        self.project = self.folder / "project"
+        self.write("project/.claude/settings.json", settings("PreToolUse", REFUSE))
 
-    def run_tool(self, tool: str, tool_input: dict) -> int:
-        payload = {"hook_event_name": "PreToolUse", "cwd": self.app, "tool_name": tool, "tool_input": tool_input}
-        proc = cli(["hook", "--settings", self.settings, "--state-dir", os.path.join(self.root, "state")],
-                   json.dumps(payload), env={"CLAUDE_CONFIG_DIR": os.path.join(self.root, "none")})
-        return proc.returncode
+    def test_its_hooks_judge_a_call_made_in_another_folder(self) -> None:
+        for cwd in (str(self.folder / "elsewhere"), str(self.project / "src"), "/a\0b", None):
+            with self.subTest(cwd=cwd):
+                done = self.bridge("hook", stdin=call(cwd=cwd), cwd=self.project)
+                self.assert_refused(done, "refused by guard")
 
-    def exit_code(self, script: str) -> int:
-        # a patch is read from the command text itself, so patches go as exec_command's string
-        tool_input = {"cmd": script} if "apply_patch" in script else {"command": ["bash", "-lc", script]}
-        payload = {"hook_event_name": "PreToolUse", "cwd": self.app,
-                   "tool_name": "exec_command" if "cmd" in tool_input else "shell", "tool_input": tool_input}
-        proc = cli(["hook", "--settings", self.settings, "--state-dir", os.path.join(self.root, "state")],
-                   json.dumps(payload), env={"CLAUDE_CONFIG_DIR": os.path.join(self.root, "none")})
-        return proc.returncode
+    def test_settings_in_the_folder_of_a_call_are_not_read(self) -> None:
+        elsewhere = self.write("elsewhere/.claude/settings.json", {"disableAllHooks": True})
+        folder = os.path.dirname(os.path.dirname(elsewhere))
+        done = self.bridge("hook", stdin=call(cwd=folder), cwd=self.project)
+        self.assert_refused(done, "refused by guard")
+        done = self.bridge("hook", stdin=call(cwd=str(self.project)))
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
 
-    def assert_refused(self, *scripts: str) -> None:
-        for script in scripts:
-            with self.subTest(script=script):
-                self.assertEqual(self.exit_code(script), 2)
+    def test_project_dir_names_another_and_is_what_hooks_see(self) -> None:
+        self.write("project/.claude/guard.sh", "echo guarded >&2; exit 2")
+        guard = settings("PreToolUse", 'sh "$CLAUDE_PROJECT_DIR/.claude/guard.sh"')
+        self.write("project/.claude/settings.json", guard)
+        payload = call(cwd=str(self.project / "src"))
+        done = self.bridge("hook", "--project-dir", str(self.project), stdin=payload)
+        self.assert_refused(done, "guarded")
+        self.assert_refused(self.bridge("hook", stdin=payload, cwd=self.project), "guarded")
 
-    def test_a_cd_to_a_folder_known_only_when_it_runs_keeps_every_folder_seen(self) -> None:
-        self.assert_refused('cd "$(git rev-parse --show-toplevel)" && echo x > secret/k',
-                            "cd $(git rev-parse --show-toplevel) && echo x > secret/k",
-                            'cd "$PWD" && echo x > secret/k',
-                            'cd src && cd "$OLDPWD" && echo x > secret/k',
-                            "cd /tmp && cd - && echo x > secret/k",
-                            "cd `pwd` && echo x > secret/k")
+    def test_a_project_that_has_been_deleted_leaves_the_user_s_hooks(self) -> None:
+        self.write("config/settings.json", settings("PreToolUse", REFUSE))
+        gone = self.folder / "gone"
+        gone.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(gone)
+        gone.rmdir()
+        env = {"CLAUDE_CONFIG_DIR": str(self.folder / "config")}
+        stdin, err = io.StringIO(json.dumps(call())), io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stdin", stdin), redirect_stderr(err):
+            self.assertEqual(cli.main(["hook"]), 2)
+        self.assertIn("refused by guard\n", err.getvalue())
 
 
-    def test_a_cd_in_a_background_job_or_a_pipeline_leaves_the_shell_where_it_was(self) -> None:
-        patch = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: secret/k\n+x\n*** End Patch\nEOF"
-        self.assert_refused("cd /tmp & echo x > secret/k",
-                            "cd /tmp | true; echo x > secret/k",
-                            "true | cd /tmp; echo x > secret/k",
-                            "cd /tmp && true & echo x > secret/k",
-                            "cd /tmp & " + patch,
-                            "cd /tmp | true; " + patch)
+class TestHook(HookCase):
+    def test_a_refusal_is_exit_2_with_the_hook_s_reason(self) -> None:
+        done = self.bridge("hook", "--settings", self.guard, stdin=call("rm -rf build"))
+        self.assert_refused(done, "refused by guard")
+
+    def test_an_answer_in_json_goes_to_stdout(self) -> None:
+        answer = {"systemMessage": "ünï"}
+        path = self.write("s.json", settings("Stop", say(answer)))
+        done = self.bridge("hook", "--settings", path, stdin={"hook_event_name": "Stop"})
+        self.assertEqual((done.returncode, json.loads(done.stdout), done.stderr), (0, answer, ""))
+
+    def test_hooks_get_the_claude_shaped_copy_of_a_codex_session_log(self) -> None:
+        log = self.write("rollout.jsonl", json.dumps(meta("sess-1")) + "\n")
+        path = self.write("s.json", settings("Stop", self.recorder("seen")))
+        state = self.folder / "logs"
+        args = ("hook", "--settings", path, "--state-dir", str(state))
+        for given, seen in ((log, str(state / "sess-1.jsonl")), ("/no/such/log", "/no/such/log")):
+            with self.subTest(given=given):
+                self.bridge(*args, stdin={"hook_event_name": "Stop", "transcript_path": given})
+                self.assertEqual(self.recorded("seen")[-1]["transcript_path"], seen)
+
+    def test_event_names_the_event_only_when_the_payload_does_not(self) -> None:
+        path = self.write("s.json", settings("Stop", self.recorder("stop"), "exit 2"))
+        for payload in ({}, {"hook_event_name": "Stop"}):
+            with self.subTest(payload=payload):
+                done = self.bridge("hook", "--settings", path, "--event", "Stop", stdin=payload)
+                self.assertEqual(json.loads(done.stdout)["decision"], "block")
+                self.assertEqual(self.recorded("stop")[-1]["hook_event_name"], "Stop")
+        done = self.bridge("hook", "--settings", self.guard, "--event", "Stop", stdin=call())
+        self.assert_refused(done, "refused by guard")
+
+    def test_a_broken_settings_file_is_skipped_and_named_and_the_others_still_guard(self) -> None:
+        broken = self.write("broken.json", "{oops")
+        args = ("hook", "--settings", broken)
+        done = self.bridge(*args, "--settings", self.guard, stdin=call())
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("refused by guard\n", done.stderr)
+        self.assertIn("broken.json is not valid JSON", done.stderr)
+        alone = self.bridge(*args, stdin={"hook_event_name": "Stop"})
+        self.assertEqual((alone.returncode, len(alone.stderr.splitlines())), (0, 1))
+        self.assertIn("is not valid JSON", alone.stderr)
+        self.assertIn("; that file's hooks did not run", alone.stderr)
+        self.assertEqual(json.loads(alone.stdout), {"systemMessage": alone.stderr.rstrip("\n")})
+
+    def test_odd_tool_inputs_pass_without_a_word(self) -> None:
+        questions = {"questions": [{"question": "q", "options": 5}]}
+        for tool, tool_input in (
+            ("web_search", {"open": ["https://example.com"]}),
+            ("web_search", {"search_query": "plain"}),
+            ("request_user_input", questions),
+        ):
+            with self.subTest(tool_input=tool_input):
+                payload = call(tool_name=tool, tool_input=tool_input)
+                done = self.bridge("hook", "--settings", self.guard, stdin=payload)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    def test_a_guard_still_judges_a_payload_that_is_hard_to_read(self) -> None:
+        plain = json.dumps(call())
+        number = plain[:-1] + f', "n": {"1" * 5000}}}'
+        for name, text in (
+            ("a byte order mark", "\ufeff" + plain),
+            ("half of a surrogate pair", json.dumps(call("echo \ud800"))),
+            ("a number of thousands of digits", number),
+            ("nested too deep", plain[:-1] + f', "deep": {DEEP}}}'),
+        ):
+            with self.subTest(name):
+                done = self.bridge("hook", "--settings", self.guard, stdin=text)
+                self.assertEqual(done.returncode, 2, done.stderr)
+
+    def test_a_guard_still_judges_a_payload_that_is_not_utf_8(self) -> None:
+        self.write("payload", json.dumps(call("echo ~")))
+        shell = r"""tr '~' '\351' <payload | "$@" """
+        done = self.bridge("hook", "--settings", self.guard, shell=shell)
+        self.assert_refused(done, "refused by guard")
+
+    def test_a_refusal_gets_out_when_nobody_can_read_the_reason(self) -> None:
+        for closed in (">&-", "2>&-", ">&- 2>&-"):
+            with self.subTest(closed=closed):
+                args = ("hook", "--settings", self.guard)
+                done = self.bridge(*args, stdin=call(), shell=f'exec "$@" {closed}')
+                self.assertEqual(done.returncode, 2)
+
+    def test_a_refusal_gets_out_when_the_reader_has_gone(self) -> None:
+        reading, writing = os.pipe()
+        os.close(reading)
+        stdin = io.StringIO(json.dumps(call()))
+        with open(writing, "w") as nobody, redirect_stderr(nobody), mock.patch("sys.stdin", stdin):
+            self.assertEqual(cli.main(["hook", "--settings", self.guard]), 2)
+
+    def test_a_reason_the_terminal_has_no_letters_for_is_escaped(self) -> None:
+        path = self.write("s.json", settings("PreToolUse", "echo é >&2; exit 2"))
+        shell = 'env PYTHONIOENCODING=ascii "$@"'
+        done = self.bridge("hook", "--settings", path, stdin=call(), shell=shell)
+        self.assert_refused(done, r"\xe9")
 
 
-    def test_a_cd_through_a_symlink_climbs_back_by_name_as_bash_does_unless_dash_p(self) -> None:
-        self.assert_refused("cd l2/.. && echo x > secret/k", "cd -L l2/.. && echo x > secret/k")
-        out = translate({"tool_name": "Bash", "cwd": self.app, "tool_input": {"command": "cd -P l2/.. && echo x > k"}})
-        self.assertEqual(out[1]["tool_input"]["file_path"], os.path.join(self.root, "elsewhere", "k"))
+class TestItsOwnFailures(HookCase):
+    """Exit 2 would read as a refusal, so a bridge that cannot do its work exits 1."""
+
+    def test_a_payload_that_is_none(self) -> None:
+        for text, why in (
+            ("", "stdin is not JSON"),
+            ("not json", "stdin is not JSON"),
+            ("[1]", "stdin is not a JSON object"),
+            ("{}", "the payload names no event; name it with --event"),
+        ):
+            with self.subTest(text=text):
+                self.assert_failed(self.bridge("hook", "--settings", self.guard, stdin=text), why)
+        closed = self.bridge("hook", "--settings", self.guard, shell='exec "$@" <&-')
+        self.assert_failed(closed, "stdin is not JSON")
+
+    def test_a_settings_file_that_is_not_there(self) -> None:
+        done = self.bridge("hook", "--settings", "/no/such/file", stdin=call())
+        self.assert_failed(done, "cannot read /no/such/file: no such file")
+
+    def test_a_payload_that_never_ends(self) -> None:
+        done = self.bridge("hook", "--budget", "0.3", shell='sleep 1 | "$@"')
+        self.assert_failed(done, "the payload or the settings took too long to arrive")
+
+    def test_anything_unexpected(self) -> None:
+        for error, line in (
+            (RuntimeError("boom"), "codex-hook-bridge: internal error: RuntimeError: boom\n"),
+            (KeyboardInterrupt(), "codex-hook-bridge: interrupted\n"),
+        ):
+            stdin, stderr = io.StringIO('{"hook_event_name": "Stop"}'), io.StringIO()
+            with self.subTest(line=line), redirect_stderr(stderr), mock.patch("sys.stdin", stdin):
+                with mock.patch.object(cli, "run_hook", side_effect=error):
+                    self.assertEqual(cli.main(["hook", "--settings", self.guard]), 1)
+                self.assertEqual(stderr.getvalue(), line)
+
+    def test_an_interrupt_leaves_no_hook_running_and_refuses_the_call(self) -> None:
+        pid = self.folder / "pid"
+        path = self.write("s.json", settings("PreToolUse", f"echo $$ >{pid}; kill $PPID; sleep 30"))
+        done = self.bridge("hook", "--settings", path, stdin=call())
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("the bridge was interrupted before 1 of 1 hook runs", done.stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)  # asks only whether it is there
 
 
-    def test_a_folder_made_earlier_in_the_command_is_entered_for_certain(self) -> None:
-        builds = "".join("mkdir -p d%d; cd d%d; make; cd ..; " % (n, n) for n in range(9))
-        self.assertEqual(self.exit_code(builds + "echo done"), 0)
-        script = "mkdir -p out; cd out; echo x > f; cd ..; echo y > g"
-        self.assertEqual(self.exit_code(script), 0)
-        out = translate({"tool_name": "Bash", "cwd": self.app, "tool_input": {"command": script}})
-        self.assertEqual([p["tool_input"]["file_path"] for p in out[1:]],
-                         [os.path.join(self.app, "out", "f"), os.path.join(self.app, "g")])
-        made = translate({"tool_name": "Bash", "cwd": self.app,
-                          "tool_input": {"command": "mkdir -m 755 -p a/b; cd a; cd b; echo x > f"}})
-        self.assertEqual([p["tool_input"]["file_path"] for p in made[1:]], [os.path.join(self.app, "a", "b", "f")])
-
-
-    def test_ordinary_commands_pass(self) -> None:
-        two_files = ("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: src/a.py\n+a\n"
-                     "*** Add File: README.md\n+r\n*** End Patch\nEOF")
-        script = "\n".join(["set -e", "cd src", "echo a > a.txt", "ls -la", "cd ..", "git status",
-                            "cd src && make", "cd ..", "mkdir -p build", "cd build", "cmake ..", "cd ..",
-                            "for f in src/*.py; do python3 -m py_compile \"$f\"; done", "cd src",
-                            "sed -i.bak 's/a/b/' a.txt", "cd ..", "npm run lint | tee lint.log",
-                            "git diff --stat", "cd src; echo done > status.txt; cd ..", "echo ok"])
-        for command in ("npm test", "git status && git diff", "cd src && echo x > out.txt",
-                        "curl -s https://example.com/api | jq .", "tar -czf out.tgz src", two_files, script):
+class TestTranslate(HookCase):
+    def test_it_prints_one_line_per_payload(self) -> None:
+        payload = {"tool_name": "Bash", "cwd": "/work/app"}
+        for command, lines in (
+            ("echo hi > a.txt", ["echo hi > a.txt", "/work/app/a.txt  [shell-write]"]),
+            ("echo a\necho \x1b[2K", [r"echo a\necho \x1b[2K"]),
+            ("echo \ud800", [r"echo \ud800"]),
+        ):
             with self.subTest(command=command):
-                self.assertEqual(self.exit_code(command), 0)
+                done = self.bridge(
+                    "translate", stdin={**payload, "tool_input": {"command": command}}
+                )
+                tools = ("Bash", "Write")
+                expected = [f"{tool:<10} {line}" for tool, line in zip(tools, lines)]
+                self.assertEqual(done.stdout.splitlines(), expected)
+
+    def test_a_payload_without_a_known_field_is_shown_as_json(self) -> None:
+        for payload, line in (
+            ({"tool_name": "mcp__a__b", "tool_input": {"é": 1}}, 'mcp__a__b  {"é": 1}'),
+            ({"hook_event_name": "Stop"}, "Stop       {}"),
+            ({"hook_event_name": "Stop", "tool_input": "x"}, 'Stop       "x"'),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.bridge("translate", stdin=payload).stdout, f"{line}\n")
+
+    def test_json_prints_the_full_payloads(self) -> None:
+        payload = {"tool_name": "view_image", "cwd": "/w", "tool_input": {"path": "x.png"}}
+        out = json.loads(self.bridge("translate", "--json", stdin=payload).stdout)
+        self.assertEqual(out[0]["tool_input"], {"file_path": "/w/x.png"})
+
+    def test_what_it_cannot_read_is_one_line_and_exit_2(self) -> None:
+        self.assert_failed(self.bridge("translate", stdin="not json"), "stdin is not JSON", 2)
+        long = self.bridge("translate", stdin=call("x" * (COMMAND_MAX + 1)))
+        self.assert_failed(long, "characters long", 2)
+        self.assertNotIn("internal error", long.stderr)
+        deep = self.bridge("translate", stdin=f'{{"deep": {DEEP}}}')
+        self.assert_failed(deep, "the payload is nested too deep to read", 2)
 
 
-    def test_a_patch_inside_a_bash_script_follows_the_cd_before_it_there(self) -> None:
-        patch = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: k\n+x\n*** End Patch\nEOF"
-        for tool, key, wrap in (("shell", "command", lambda c: ["bash", "-lc", c]),
-                                ("local_shell", "action", lambda c: {"type": "exec", "command": ["bash", "-lc", c]}),
-                                ("exec_command", "cmd", lambda c: "bash -lc %s" % shlex.quote(c))):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.run_tool(tool, {key: wrap("cd secret && " + patch)}), 2)
-                self.assertEqual(self.run_tool(tool, {key: wrap(patch)}), 0)
-
-
-    def test_a_shift_inside_arithmetic_is_not_a_heredoc(self) -> None:
-        self.assert_refused("echo $((1<<2))\necho x > secret/k\n2", "((n = 1<<2))\necho x > secret/k\n2",
-                            'echo "$((1<<2))"\necho x > secret/k\n2')
-
-
-    def test_pushd_and_popd_are_followed_like_cd(self) -> None:
-        self.assert_refused("cd src && pushd .. && echo x > secret/k",
-                            "pushd secret && pushd /tmp && popd && echo x > k",
-                            "cd secret && pushd /tmp && pushd && echo x > k",
-                            "cd secret && pushd /tmp && pushd +1 && echo x > k",
-                            "cd /tmp && popd && echo x > secret/k")
-        self.assertEqual(self.exit_code("pushd src && popd && echo x > out.txt"), 0)
-        out = translate({"tool_name": "Bash", "cwd": self.app,
-                         "tool_input": {"command": "pushd src && echo a > a.txt && popd && echo b > b.txt"}})
-        self.assertEqual([p["tool_input"]["file_path"] for p in out[1:]],
-                         [os.path.join(self.app, "src", "a.txt"), os.path.join(self.app, "b.txt")])
+class TestAsAFunction(unittest.TestCase):
+    def test_without_arguments_it_takes_the_process_s_own(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", ["codex-hook-bridge"]), redirect_stderr(stderr):
+            self.assertEqual(cli.main(), 2)
+        self.assertIn("a command is required", stderr.getvalue())
 
 
 if __name__ == "__main__":

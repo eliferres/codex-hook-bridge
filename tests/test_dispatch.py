@@ -50,6 +50,21 @@ def nested(depth: int) -> Any:
     return value
 
 
+class AnswerCase(ScratchCase):
+    def assert_refused(self, answer: Answer, why: str) -> None:
+        """Fail unless the call is refused with one line."""
+        self.assertEqual((answer.stdout, answer.exit_code), ("", 2))
+        self.assertEqual(len(answer.stderr.splitlines()), 1)
+        self.assertIn(why, answer.stderr)
+
+    def assert_goes_ahead(self, answer: Answer, what: str) -> None:
+        """Fail unless the call goes ahead and one line tells the user what went wrong."""
+        line = answer.stderr.rstrip("\n")
+        self.assertEqual(answer, Answer(json.dumps({"systemMessage": line}), f"{line}\n", 0))
+        self.assertNotIn("\n", line)
+        self.assertIn(what, line)
+
+
 class TestWhichHooksRun(ScratchCase):
     def test_a_shell_call_reaches_bash_hooks_in_the_shape_of_claude_code(self) -> None:
         answer = run_hook(
@@ -114,7 +129,7 @@ class TestWhichHooksRun(ScratchCase):
         self.assertEqual(run_hook({"hook_event_name": "Interrupt"}, [hook]), PROCEED)
 
 
-class TestVerdicts(ScratchCase):
+class TestVerdicts(AnswerCase):
     def setUp(self) -> None:
         super().setUp()
         self.pid = self.folder / "pid"
@@ -134,8 +149,9 @@ class TestVerdicts(ScratchCase):
         deny = json.dumps({"hookSpecificOutput": specific})
         for name, hook in (
             ("without a reason", guard("exit 2")),
-            ("with a child holding the output", guard(f"sleep 3 & {REFUSE}")),
-            ("with a child writing without end", guard(f"yes & echo $! >{self.pid}; {REFUSE}")),
+            ("through a child", guard(f"exec > >(tee -a {self.folder}/log); {say(deny)}")),
+            ("after the hook has ended", guard(f"(sleep 0.3; {say(deny)}) &")),
+            ("before what a child prints", guard(f"(sleep 0.3; echo ok) & {say(deny)}")),
             ("after a byte order mark", guard(say(f"\ufeff{deny}"))),
             ("beside a very long number", guard(say(f'{deny[:-1]}, "n": {"1" * 5000}}}'))),
             ("beside JSON nested too deep", guard(say(f'{deny[:-1]}, "n": {DEEP}}}'))),
@@ -147,6 +163,20 @@ class TestVerdicts(ScratchCase):
                 answer = run_hook(call(), [hook], budget=5)
                 self.assertEqual(answer.exit_code, 2, answer.stderr)
                 self.assertTrue(answer.stderr.strip())
+
+    def test_a_child_that_keeps_the_output_open_cannot_hold_a_refusal_back(self) -> None:
+        with mock.patch.object(runner, "LINGER", 0.2):
+            for child in ("sleep 3", "yes"):
+                with self.subTest(child=child):
+                    hook = guard(f"{child} & echo $! >{self.pid}; {REFUSE}")
+                    answer = run_hook(call(), [hook], budget=5)
+                    self.stop_child()
+                    self.assertEqual(answer, Answer("", "refused by guard\n", 2))
+
+    def test_a_hook_that_leaves_a_child_with_its_output_open_is_named(self) -> None:
+        with mock.patch.object(runner, "LINGER", 0.2):
+            answer = run_hook(call(), [guard("sleep 3 &")])
+        self.assert_goes_ahead(answer, "sleep 3 & left a program running that holds its output")
 
     def test_a_refusal_survives_whatever_the_hook_beside_it_does(self) -> None:
         for name, hook in (
@@ -166,36 +196,31 @@ class TestVerdicts(ScratchCase):
 
     def test_a_missing_script_does_not_keep_the_session_from_ending(self) -> None:
         answer = run_hook({"hook_event_name": "Stop"}, [route("Stop", "", "python3 /no/such.py")])
-        self.assertEqual((answer.stdout, answer.exit_code), ("", 0))
-        self.assertIn("python3 /no/such.py could not start", answer.stderr)
+        self.assert_goes_ahead(answer, "python3 /no/such.py could not start")
 
     def test_a_crash_stops_nothing_and_is_named(self) -> None:
         answer = run_hook(call(), [guard("echo something broke >&2; exit 1")])
-        self.assertEqual((answer.stdout, answer.exit_code), ("", 0))
-        self.assertIn("exited 1: something broke; the call was not blocked\n", answer.stderr)
+        self.assert_goes_ahead(answer, "exited 1: something broke; the call was not blocked")
 
     def test_a_command_that_cannot_start_is_named(self) -> None:
         answer = run_hook(call(), [guard("/no/such/hook.sh")])
-        self.assertEqual(answer.exit_code, 0)
-        self.assertIn("/no/such/hook.sh could not start", answer.stderr)
+        self.assert_goes_ahead(answer, "/no/such/hook.sh could not start")
 
     def test_a_handler_with_nothing_to_run_is_named(self) -> None:
         handler = {"type": "command", "comand": REFUSE}
         answer = run_hook(call(), [Route("PreToolUse", "", handler, "/s.json")])
-        line = "a hook in /s.json could not start: it has no command; the call was not blocked"
-        self.assertEqual(answer, Answer("", f"codex-hook-bridge: {line}\n", 0))
+        self.assert_goes_ahead(answer, "a hook in /s.json could not start: it has no command")
         self.assertEqual(run_hook(call(), [guard("", onFailure="block")]).exit_code, 2)
 
     def test_a_name_in_a_message_cannot_draw_lines_of_its_own(self) -> None:
         answer = run_hook(call(), [guard("exit 1 #\n\x1b[2K")])
-        self.assertIn(r"exit 1 #\n\x1b[2K exited 1", answer.stderr)
+        self.assert_goes_ahead(answer, r"exit 1 #\n\x1b[2K exited 1")
 
     def test_a_hook_past_its_timeout_does_not_hold_the_call(self) -> None:
         started = time.monotonic()
         answer = run_hook(call(), [guard("sleep 20", timeout=0.3)])
         self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual(answer.exit_code, 0)
-        self.assertIn("sleep 20 timed out; treated as a non-blocking error", answer.stderr)
+        self.assert_goes_ahead(answer, "sleep 20 timed out; treated as a non-blocking error")
 
     def test_many_slow_hooks_do_not_starve_a_fast_guard_of_its_turn(self) -> None:
         slow = [guard(f"sleep 2{n:02}") for n in range(20)]
@@ -206,19 +231,12 @@ class TestVerdicts(ScratchCase):
     def test_a_matcher_python_cannot_evaluate_is_named_once(self) -> None:
         hook = route("PreToolUse", "(?<tool>Bash)", REFUSE)
         answer = run_hook(call(), [hook, hook._replace(source="other.json")])
-        self.assertEqual(answer.exit_code, 0)
-        self.assertEqual(len(answer.stderr.splitlines()), 1)
         what = "matcher '(?<tool>Bash)' is not a regular expression Python can evaluate"
-        self.assertIn(what, answer.stderr)
+        self.assert_goes_ahead(answer, what)
 
 
-class TestCallsNoHookCouldJudge(ScratchCase):
+class TestCallsNoHookCouldJudge(AnswerCase):
     """Let through, each of these would be a call no guard has checked."""
-
-    def assert_refused(self, answer: Answer, why: str) -> None:
-        self.assertEqual((answer.stdout, answer.exit_code), ("", 2))
-        self.assertEqual(len(answer.stderr.splitlines()), 1)
-        self.assertIn(why, answer.stderr)
 
     def test_a_command_too_long_to_read_is_refused_when_any_hook_is_set_for_its_event(self) -> None:
         payload = call(command="x" * (COMMAND_MAX + 1))
@@ -254,8 +272,7 @@ class TestCallsNoHookCouldJudge(ScratchCase):
     def test_a_stop_is_never_refused_by_the_bridge_itself(self) -> None:
         payload = {"hook_event_name": "Stop"}
         answer = run_hook(payload, [route("Stop", "", "sleep 0.3; kill -TERM $PPID; sleep 20")])
-        self.assertEqual((answer.stdout, answer.exit_code), ("", 0))
-        self.assertIn("interrupted before 1 of 1", answer.stderr)
+        self.assert_goes_ahead(answer, "interrupted before 1 of 1")
 
 
 class TestWhatHooksGet(ScratchCase):

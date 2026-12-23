@@ -154,6 +154,7 @@ class TestHook(HookCase):
         self.assertEqual((alone.returncode, len(alone.stderr.splitlines())), (0, 1))
         self.assertIn("is not valid JSON", alone.stderr)
         self.assertIn("; that file's hooks did not run", alone.stderr)
+        self.assertEqual(json.loads(alone.stdout), {"systemMessage": alone.stderr.rstrip("\n")})
 
     def test_odd_tool_inputs_pass_without_a_word(self) -> None:
         questions = {"questions": [{"question": "q", "options": 5}]}

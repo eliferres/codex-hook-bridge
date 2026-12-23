@@ -6,6 +6,7 @@ import json
 import unittest
 from typing import Any
 
+from codex_hook_bridge.events import EVENTS
 from codex_hook_bridge.reply import Answer, reply
 from codex_hook_bridge.verdict import Verdict
 
@@ -37,6 +38,16 @@ class TestRefusals(unittest.TestCase):
                 answer = reply(event, [Verdict(refusal="tests fail"), Verdict(stop="enough")])
                 self.assertEqual(answer, as_json(**{"continue": False, "stopReason": "enough"}))
 
+    def test_continue_false_ends_the_turn_that_starts_a_session(self) -> None:
+        verdicts = [Verdict(refusal="no", message="hi", context="one"), Verdict(stop="enough")]
+        specific = {"hookEventName": "SessionStart", "additionalContext": "one"}
+        answer = as_json(
+            hookSpecificOutput=specific,
+            systemMessage="hi\n\nno",
+            **{"continue": False, "stopReason": "enough"},
+        )
+        self.assertEqual(reply("SessionStart", verdicts), answer)
+
     def test_compaction_is_refused_with_continue_false(self) -> None:
         answer = reply("PreCompact", [Verdict(refusal="not now")])
         self.assertEqual(answer, as_json(**{"continue": False, "stopReason": "not now"}))
@@ -44,8 +55,13 @@ class TestRefusals(unittest.TestCase):
     def test_where_there_is_nothing_to_stop_a_refusal_is_a_warning(self) -> None:
         for event in EVENTS_WITH_NOTHING_TO_STOP:
             with self.subTest(event=event):
-                answer = reply(event, [Verdict(refusal="no", message="hi"), Verdict(stop="halt")])
-                self.assertEqual(answer, as_json(systemMessage="hi\n\nno\n\nhalt"))
+                answer = reply(event, [Verdict(refusal="no", message="hi"), Verdict(refusal="nor")])
+                self.assertEqual(answer, as_json(systemMessage="hi\n\nno\n\nnor"))
+        for event in ("SubagentStart", "PostCompact", "SessionEnd"):
+            with self.subTest(event=event):
+                self.assertEqual(
+                    reply(event, [Verdict(stop="halt")]), as_json(systemMessage="halt")
+                )
 
 
 class TestContext(unittest.TestCase):
@@ -68,11 +84,30 @@ class TestContext(unittest.TestCase):
 
 
 class TestFailures(unittest.TestCase):
-    def test_a_failure_is_a_line_on_stderr_beside_any_answer(self) -> None:
-        failures = [Verdict(failure="a failed"), Verdict(failure="b failed")]
-        self.assertEqual(reply("Stop", failures), Answer("", "a failed\nb failed\n", 0))
-        refused = reply("PreToolUse", [*failures, Verdict(refusal="no")])
-        self.assertEqual(refused, Answer("", "no\na failed\nb failed\n", 2))
+    """Codex shows what is on stderr for a refusal only; a message it always shows."""
+
+    failures = (Verdict(failure="a failed"), Verdict(failure="b failed"))
+
+    def test_the_user_is_told_when_the_call_goes_ahead(self) -> None:
+        for event in EVENTS:
+            with self.subTest(event=event):
+                answer = as_json(systemMessage="hi\n\na failed\nb failed")
+                answer = answer._replace(stderr="a failed\nb failed\n")
+                self.assertEqual(reply(event, [*self.failures, Verdict(message="hi")]), answer)
+
+    def test_the_user_is_told_beside_a_refusal_in_json(self) -> None:
+        for event in (*STOP_EVENTS, "PreCompact"):
+            with self.subTest(event=event):
+                refused = reply(event, [Verdict(refusal="no")])
+                told = {**json.loads(refused.stdout), "systemMessage": "a failed\nb failed"}
+                answer = as_json(**told)._replace(stderr="a failed\nb failed\n")
+                self.assertEqual(reply(event, [*self.failures, Verdict(refusal="no")]), answer)
+
+    def test_beside_a_refusal_with_exit_2_they_follow_its_reason(self) -> None:
+        for event in TOOL_AND_PROMPT_EVENTS:
+            with self.subTest(event=event):
+                answer = reply(event, [*self.failures, Verdict(refusal="no")])
+                self.assertEqual(answer, Answer("", "no\na failed\nb failed\n", 2))
 
 
 if __name__ == "__main__":

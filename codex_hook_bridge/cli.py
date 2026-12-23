@@ -101,14 +101,19 @@ def cmd_hook(args: argparse.Namespace) -> int:
     event = payload["hook_event_name"] = str(payload.get("hook_event_name") or args.event or "")
     if not event:
         raise UsageError("the payload names no event; name it with --event")
-    for problem in skipped:  # named, never silent, but the other files' guards still run
-        _complain(f"{problem}; that file's hooks did not run")
     deadline = started + time_allowed(event, args.budget)
     copy_time = min(COPY_TIME, (deadline - time.monotonic()) / 5)  # the hooks need the rest
     transcript = mirror(payload, args.state_dir, copy_time)
     if transcript:
         payload["transcript_path"] = transcript
-    answer = run_hook(payload, routes, budget=deadline - time.monotonic(), project_dir=project)
+    answer = run_hook(
+        payload,
+        routes,
+        budget=deadline - time.monotonic(),
+        project_dir=project,
+        # Named, never silent, but the guards in the other files still run.
+        problems=[f"{problem}; that file's hooks did not run" for problem in skipped],
+    )
     _write(sys.stdout, f"{answer.stdout}\n" if answer.stdout else "")
     _write(sys.stderr, answer.stderr)
     return answer.exit_code

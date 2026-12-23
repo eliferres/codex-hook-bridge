@@ -158,20 +158,22 @@ def run_hook(
     routes: Sequence[Route],
     budget: float = DEFAULT_BUDGET,
     project_dir: str = "",
+    problems: Sequence[str] = (),
 ) -> Answer:
     """Run every hook a Codex payload matches, inside `budget` seconds, and return the reply.
 
-    Hooks see `project_dir` as their project, or without one the payload's cwd. For the main thread
-    only.
+    Hooks see `project_dir` as their project, or without one the payload's cwd. The reply also
+    names the `problems` that were found on the way here. For the main thread only.
     """
     event = str(payload.get("hook_event_name") or "")
     routes = [route for route in routes if route.event == event]
+    failures = [Verdict(failure=notice(problem)) for problem in problems]
     if event not in EVENTS or not routes:
-        return Answer("", "", 0)
+        return reply(event, failures)
     deadline = time.monotonic() + time_allowed(event, budget)
     try:
-        runs, problems = _plan(event, payload, routes, deadline - time.monotonic())
-        verdicts = _judge(event, runs, deadline, project_dir or _call_folder(payload))
+        runs, unfit = _plan(event, payload, routes, deadline - time.monotonic())
+        verdicts = _judge(event, runs, deadline, project_dir or _call_folder(payload)) + unfit
     except _Unjudged as error:
-        return reply(event, [_unjudged(event, str(error))])
-    return reply(event, verdicts + problems)
+        verdicts = [_unjudged(event, str(error))]
+    return reply(event, verdicts + failures)

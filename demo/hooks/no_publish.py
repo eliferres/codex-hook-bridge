@@ -1,4 +1,5 @@
-"""Refuse a manual package publish: exit 2 with the reason on stderr, Claude Code's plain way to block."""
+"""Refuse to publish by hand: exit 2 with the reason on stderr, Claude Code's plain way to block."""
+
 import json
 import re
 import sys

@@ -1,4 +1,5 @@
 """Record each search pattern. Matched on Claude Code's Grep tool, which Codex has no twin for."""
+
 import json
 import sys
 

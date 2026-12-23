@@ -18,6 +18,9 @@ Changelog = "https://github.com/eliferres/codex-hook-bridge/blob/main/CHANGELOG.
 [project.scripts]
 codex-hook-bridge = "codex_hook_bridge:main"
 
+[dependency-groups]
+dev = ["coverage==7.18.0", "mypy==2.5.0", "ruff==0.17.8"]
+
 [tool.setuptools]
 packages = ["codex_hook_bridge"]
 
@@ -26,3 +29,40 @@ codex_hook_bridge = ["py.typed"]
 
 [tool.setuptools.dynamic]
 version = { attr = "codex_hook_bridge.version.__version__" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = [
+    "A", "ARG", "B", "C4", "C90", "D", "E", "F", "FURB", "I", "N", "PERF", "PIE", "PL", "RET",
+    "RUF", "SIM", "UP", "W",
+]
+ignore = [
+    "D107",    # what the constructor takes is in the class docstring
+    "N818",    # Untranslatable is public, and reads better than UntranslatableError
+    "PLR2004", # exit code 2 reads better as 2 than as a named constant
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"] # a test's name says what it proves
+
+[tool.mypy]
+strict = true
+python_version = "3.10" # the oldest mypy can target; the test matrix covers 3.9
+files = ["codex_hook_bridge", "tests", "demo"]
+mypy_path = "tests"
+
+[tool.coverage.run]
+branch = true
+source = ["codex_hook_bridge"]
+patch = ["subprocess"]
+
+[tool.coverage.report]
+exclude_also = ["if __name__ == .__main__.:"]
+fail_under = 100
+show_missing = true

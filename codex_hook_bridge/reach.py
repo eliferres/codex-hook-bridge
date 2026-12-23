@@ -15,6 +15,7 @@ CLAUDE_ONLY_EVENTS = {
     "Notification": "Codex fires no notification event",
     "PermissionRequest": "Codex has a PermissionRequest event, but the bridge does not carry "
     "approval decisions",
+    "Interrupt": "Codex has an Interrupt event, but the bridge does not carry it",
     "PermissionDenied": "Codex fires no event after a denied permission",
     "PostToolUseFailure": "Codex has no separate failure event; a failed shell call still runs "
     "PostToolUse",
@@ -22,6 +23,7 @@ CLAUDE_ONLY_EVENTS = {
     "Setup": "Codex has no setup run",
     "InstructionsLoaded": "Codex fires no event when it loads instruction files",
     "UserPromptExpansion": "Codex fires no event when a slash command expands",
+    "PreSkillShellCommand": "Codex runs no commands when it loads a skill",
     "MessageDisplay": "Codex fires no event when a message is displayed",
     "StopFailure": "Codex fires no event when a turn fails",
     "TeammateIdle": "Codex has no agent teams",
@@ -46,7 +48,7 @@ CLAUDE_ONLY_TOOLS = {
     "PowerShell": "Codex reports every shell call as Bash",
     "NotebookEdit": "Codex edits notebooks with apply_patch, which reaches Write and Edit hooks",
     "ExitPlanMode": "Codex plan mode is a setting, not a tool call a hook sees",
-    "Skill": "Codex reads skills as files; there is no skill tool call",
+    "Skill": "Codex reads skills as files, or with tools that pass through under their own names",
     "TodoWrite": "Codex keeps its plan with update_plan, which passes through under its own name",
     "Workflow": "Codex has no workflow tool",
     "MultiEdit": "MultiEdit is no longer a Claude Code tool; each patch hunk arrives as an Edit",

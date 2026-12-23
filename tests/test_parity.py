@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import unittest
 from typing import Any
 
 from scratch import ScratchCase, settings
 
 from codex_hook_bridge.parity import Acceptance, check, failed, load_accepted, render
+from codex_hook_bridge.reach import CLAUDE_ONLY_EVENTS, CLAUDE_ONLY_TOOLS
 from codex_hook_bridge.settings import Route, SettingsError
 
 
@@ -50,6 +52,8 @@ class TestReach(unittest.TestCase):
             ("PreToolUse", "Grep|Glob", searches),
             ("PreToolUse", "MultiEdit", multi),
             ("Notification", "", "Codex fires no notification event"),
+            ("Interrupt", "user", "Codex has an Interrupt event, but the bridge does not carry it"),
+            ("PreSkillShellCommand", "Bash", "Codex runs no commands when it loads a skill"),
         ):
             with self.subTest(event=event, matcher=matcher):
                 self.assertEqual(verdict(route(event, matcher)), ("unreachable", reason))
@@ -203,6 +207,18 @@ class TestReport(ScratchCase):
     def test_the_command_reads_the_project_it_runs_in(self) -> None:
         self.write(".claude/settings.json", settings("Stop", "a.sh"))
         self.assertIn("Stop: a.sh", self.bridge("parity").stdout)
+
+
+class TestReadme(unittest.TestCase):
+    def test_its_limitations_name_every_event_and_tool_that_codex_lacks(self) -> None:
+        readme = (pathlib.Path(__file__).parent.parent / "README.md").read_text("utf-8")
+        for start, table in (
+            ("- **Claude Code events with no Codex counterpart", CLAUDE_ONLY_EVENTS),
+            ("- **Claude Code tools with no Codex twin", CLAUDE_ONLY_TOOLS),
+        ):
+            with self.subTest(start=start):
+                item = readme.partition(start)[2].partition("\n- **")[0]
+                self.assertEqual([name for name in table if f"`{name}`" not in item], [])
 
 
 if __name__ == "__main__":

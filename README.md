@@ -230,12 +230,13 @@ ever deleted, so other files in a shared `--state-dir` are left alone.
 
 - **Claude Code events with no Codex counterpart never fire under Codex:**
   `Notification`, `PermissionDenied`, `PostToolUseFailure`, `PostToolBatch`,
-  `Setup`, `InstructionsLoaded`, `UserPromptExpansion`, `MessageDisplay`,
-  `StopFailure`, `TeammateIdle`, `TaskCreated`, `TaskCompleted`,
-  `ConfigChange`, `CwdChanged`, `DirectoryAdded`, `FileChanged`,
-  `WorktreeCreate`, `WorktreeRemove`, `PreModelSwitch`, `PostModelSwitch`,
-  `Elicitation`, `ElicitationResult`. Codex does fire `PermissionRequest`,
-  but the bridge does not carry approval decisions.
+  `Setup`, `InstructionsLoaded`, `UserPromptExpansion`,
+  `PreSkillShellCommand`, `MessageDisplay`, `StopFailure`, `TeammateIdle`,
+  `TaskCreated`, `TaskCompleted`, `ConfigChange`, `CwdChanged`,
+  `DirectoryAdded`, `FileChanged`, `WorktreeCreate`, `WorktreeRemove`,
+  `PreModelSwitch`, `PostModelSwitch`, `Elicitation`, `ElicitationResult`.
+  Codex does fire `PermissionRequest` and `Interrupt`, but the bridge carries
+  neither approval decisions nor interrupts.
 - **Claude Code tools with no Codex twin:** `Glob` and `Grep` (Codex searches
   through the shell, so those calls reach `Bash` hooks), `PowerShell`,
   `NotebookEdit` (notebook edits arrive as `apply_patch`), `ExitPlanMode`,
